@@ -1,0 +1,6 @@
+meta.id: URScreen.Audio
+meta.name: UR Screen Audio
+meta.author: UR Screen
+meta.description: Transmite el audio del PC a la app UR Screen. Se usa desde la app.
+meta.platform: windows
+meta.tags.category: utility

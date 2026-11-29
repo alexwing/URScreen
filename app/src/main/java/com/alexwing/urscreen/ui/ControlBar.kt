@@ -30,6 +30,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
@@ -41,6 +42,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.alexwing.urscreen.audio.AudioState
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -50,6 +52,7 @@ private val IconSize = 20.dp
 
 private val IdleIcon = Color.White.copy(alpha = 0.9f)
 private val ActiveIcon = Color(0xFF8FBBFF)
+private val ErrorIcon = Color(0xFFFF8A80)
 
 /**
  * Barra de controles compacta: solo iconos, centrada y pegada arriba, y se puede mover agarrándola por el asa de la
@@ -61,11 +64,13 @@ fun ControlBar(
     monitor: Int,
     monitorCount: Int,
     keyboardOpen: Boolean,
+    audio: AudioState,
     offset: Offset,
     onOffsetChange: (Offset) -> Unit,
     viewSize: IntSize,
     onMonitor: (Int) -> Unit,
     onToggleKeyboard: () -> Unit,
+    onToggleAudio: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -115,6 +120,22 @@ fun ControlBar(
         if (monitorCount > 1) MonitorButton(monitor, monitorCount, onMonitor)
         BarButton("Teclado", onClick = onToggleKeyboard) {
             KeyboardIcon(if (keyboardOpen) ActiveIcon else IdleIcon)
+        }
+        BarButton(
+            when (audio) {
+                AudioState.Off -> "Activar el audio del PC"
+                AudioState.Starting -> "Activando el audio del PC"
+                AudioState.On -> "Silenciar el audio del PC"
+                is AudioState.Unavailable -> "Audio del PC no disponible: reintentar"
+            },
+            onClick = onToggleAudio,
+        ) {
+            when (audio) {
+                AudioState.Off -> SpeakerIcon(IdleIcon, waves = false, crossed = true)
+                AudioState.Starting -> SpeakerIcon(ActiveIcon.copy(alpha = 0.5f), waves = true, crossed = false)
+                AudioState.On -> SpeakerIcon(ActiveIcon, waves = true, crossed = false)
+                is AudioState.Unavailable -> SpeakerIcon(ErrorIcon, waves = false, crossed = true)
+            }
         }
         BarButton("Salir", onClick = onDisconnect) { PowerIcon(IdleIcon) }
     }
@@ -197,6 +218,37 @@ private fun KeyboardIcon(color: Color) {
             drawCircle(color, 0.95f * u, Offset((5f + i * 3.3f) * u, 11f * u))
         }
         drawLine(color, Offset(6.5f * u, 13.6f * u), Offset(13.5f * u, 13.6f * u), 1.3f * u, StrokeCap.Round)
+    }
+}
+
+/** Altavoz: la caja con su cono; con ondas suena, tachado está apagado o no disponible. */
+@Composable
+private fun SpeakerIcon(color: Color, waves: Boolean, crossed: Boolean) {
+    Canvas(Modifier.size(IconSize)) {
+        val u = size.width / 20f
+        val body = Path().apply {
+            moveTo(2.5f * u, 7.5f * u)
+            lineTo(6f * u, 7.5f * u)
+            lineTo(10.5f * u, 3.8f * u)
+            lineTo(10.5f * u, 16.2f * u)
+            lineTo(6f * u, 12.5f * u)
+            lineTo(2.5f * u, 12.5f * u)
+            close()
+        }
+        drawPath(body, color)
+        if (waves) {
+            for (r in listOf(4f, 7f)) {
+                drawArc(
+                    color, startAngle = -42f, sweepAngle = 84f, useCenter = false,
+                    topLeft = Offset((10.5f - r) * u, (10f - r) * u), size = Size(2 * r * u, 2 * r * u),
+                    style = Stroke(1.6f * u, cap = StrokeCap.Round),
+                )
+            }
+        }
+        if (crossed) {
+            drawLine(color, Offset(13.5f * u, 7.5f * u), Offset(18.5f * u, 12.5f * u), 1.7f * u, StrokeCap.Round)
+            drawLine(color, Offset(18.5f * u, 7.5f * u), Offset(13.5f * u, 12.5f * u), 1.7f * u, StrokeCap.Round)
+        }
     }
 }
 

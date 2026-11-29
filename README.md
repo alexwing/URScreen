@@ -39,13 +39,43 @@ se use. Requiere Android 8.0 (API 26) o superior y el servidor de Unified Remote
    que se puede **mantener** una tecla (Windows la repite sola) o mantener Mayús con un dedo y pulsar otra con otro.
    Doble toque rápido sobre un modificador (Mayús, Ctrl, Alt, Win, AltGr) lo deja fijado hasta el siguiente toque.
    Al cerrar el teclado, pasar la app a segundo plano o salir, se sueltan todas las teclas.
-6. Barra de controles de solo iconos (selector de pantalla si el PC tiene más de un monitor, teclado, salir), centrada
+6. Barra de controles de solo iconos (selector de pantalla si el PC tiene más de un monitor, teclado, audio, salir), centrada
    y pegada arriba, en pantalla completa. Se mueve agarrándola por el asa de la izquierda (puntos y fps).
    El Intro del teclado es una sola tecla en forma de L, como en un teclado ISO.
 7. Teclado y ratón físicos (Bluetooth o USB): las teclas llegan al PC con los mismos nombres que usa el teclado en
    pantalla, y el ratón mueve el cursor del PC, con rueda, botones izquierdo, derecho y central, y arrastrar y soltar.
 8. Al abrir, prueba la conexión con lo guardado (dirección, puerto, usuario y contraseña); si es correcta entra directamente
    al escritorio y, si no, deja el formulario relleno con el motivo. Tras «Salir» no se vuelve a conectar solo.
+9. Audio del PC (icono del altavoz de la barra, apagado por defecto): suena en el dispositivo lo que suena en el PC.
+   **Necesita un complemento en el PC**, porque el servidor de Unified Remote no transmite audio; ver el apartado
+   siguiente. Se apaga solo al pasar la app a segundo plano, al salir o al perder la conexión.
+
+## Audio del PC: el complemento
+
+El servidor de Unified Remote no trae audio (su remote `Screen` solo manda imagen y cursor, y ninguna de sus librerías
+Lua captura sonido), así que el audio lo da un remote propio, `URScreen.Audio`, que se instala en el PC (Windows):
+
+```
+powershell -ExecutionPolicy Bypass -File server\URScreenAudio\Install.ps1
+```
+
+Compila `UrAudioCapture.cs` con el compilador de C# que ya trae Windows, copia el remote a
+`%ProgramData%\Unified Remote\Remotes\Custom\URScreenAudio` y **hay que reiniciar el servidor de Unified Remote** (solo
+lee los remotes al arrancar). `-Quitar` lo desinstala. Si el PC no lo tiene, el icono se pone rojo a los 4 s y dice por qué.
+
+Cómo funciona:
+
+- `UrAudioCapture.exe` captura lo que suena por el dispositivo de salida predeterminado (WASAPI en modo *loopback*) y lo
+  deja en trozos de 20 ms, PCM de 16 bits estéreo a la mitad de la frecuencia del dispositivo (24 kHz con 48 kHz: unos
+  94 KB/s), en una carpeta propia de cada emisión. Termina solo si desaparece la carpeta, aparece `stop` o el remote deja
+  de tocar `alive` durante 6 s, así que no queda colgado si el móvil se va sin avisar.
+- `remote.lua` lee esos trozos cada 30 ms y los manda por **la misma conexión autenticada** del puerto 9800, no por un
+  puerto nuevo: la app abre una segunda conexión con otro identificador de dispositivo y carga `URScreen.Audio` en ella.
+  Llegan en base64 dentro de la propiedad `text` del control `audio` (~130 KB/s), con un latido (`audio_alive`) cada segundo.
+- La app los pone en una cola (`JitterQueue`, junta 80 ms antes de sonar y tira lo que pase de 140 ms) y los reproduce con
+  un `AudioTrack` de latencia baja. Medido contra un servidor real: 50 trozos/s, ninguno perdido ni descartado, ningún
+  corte de la pista en 20 s, y huecos de hasta ~130 ms entre envíos.
+- Como el resto del protocolo, **el audio viaja sin cifrar**; úsalo en una red de confianza o por VPN.
 
 ## Seguridad
 
@@ -103,10 +133,14 @@ app/src/main/java/com/alexwing/urscreen/
   net/UrConnection.kt      socket y framing por longitud
   net/UrSession.kt         handshake, autenticación, carga y bucle de fotogramas
   net/FramePacer.kt        ritmo de peticiones: se frena con la pantalla quieta, vuelve a tope con la actividad
+  audio/AudioStreamer.kt   segunda conexión: carga URScreen.Audio, pide el audio y lo reproduce
+  audio/AudioChunks.kt     separa los trozos [seq][bytes][PCM] que manda el complemento
+  audio/JitterQueue.kt     cola con precarga que absorbe la irregularidad de la red (lógica pura, probada)
+  audio/PcmPlayer.kt       AudioTrack en su propio hilo
   security/                contraseña cifrada: SecretBox (AES-GCM), KeystoreKey, CredentialStore
   ui/ViewerViewModel.kt    estado, conexión automática, decodificado JPEG, cola ordenada de entrada, teclas, monitor
   ui/ViewerScreen.kt       formulario de conexión y visor (Compose)
-  ui/ControlBar.kt         barra de iconos movible (pantalla, teclado, salir)
+  ui/ControlBar.kt         barra de iconos movible (pantalla, teclado, audio, salir)
   ui/RemoteGestures.kt     reconocimiento de gestos (toque, pulsación larga, 2 y 3 dedos)
   ui/ViewTransform.kt      zoom y desplazamiento de la vista (lógica pura)
   ui/TapMapper.kt          toque -> coordenadas del escritorio
@@ -117,6 +151,7 @@ app/src/main/java/com/alexwing/urscreen/
   ui/BackdropMapper.kt     trozo del fotograma bajo el teclado (para el difuminado)
   ui/WindowOffset.kt       límites al arrastrar la ventana del teclado y la barra
 tools/                     scripts de PowerShell: medir los objetos GDI del servidor y subir su límite
+server/URScreenAudio/      complemento de audio para el PC: remote Lua, capturador en C# e instalador
 ```
 
 ## Lo que se sabe del servidor (comprobado contra uno real)
@@ -159,6 +194,17 @@ posición. Sus efectos, medidos con una ventana de prueba que registra todo lo q
   posición real del cursor del PC (control `cursor`), con lo que se sabe cuántos `MoveTo` ha ejecutado ya el
   servidor; mientras vaya al día se envía cada 16 ms (hasta 4 sin confirmar) y si se retrasa baja a 16 envíos por
   segundo. Un clic o un giro de rueda no repiten el `MoveTo` si el cursor ya está ahí.
+- **Para escribir un remote propio que mande datos al cliente** (lo que hace el complemento de audio):
+  - El servidor solo lee los remotes al arrancar; una carpeta nueva en `Remotes\Custom` no se ve hasta reiniciarlo, y
+    cargar un remote que no existe no se contesta (el log del servidor dice `unknown or missing remote`).
+  - La propiedad `image` de un control **se trata como ruta o URI**: con bytes cualesquiera falla en parte de los envíos
+    (`File not found`, `Unknown URI scheme`) y esas actualizaciones se pierden. Los datos binarios hay que mandarlos en
+    base64 por `text` (`libs.data.tobase64`).
+  - `libs.script.shell` espera a que se cierre la salida del comando, y un proceso lanzado con `start` hereda esa tubería:
+    el remote se bloquea mientras viva. `Start-Process` de PowerShell no la hereda.
+  - `libs.fs.read` y `fs.write` conservan los bytes (probado con los 256 valores); `libs.fs.temp()` crea una carpeta
+    distinta en cada llamada, y `libs.timer.time()` devuelve milisegundos.
+  - Un temporizador de 30 ms se ejecuta cada ~33 ms, con huecos de hasta ~130 ms.
 
 ## Formato del paquete
 

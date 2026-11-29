@@ -1,5 +1,6 @@
 package com.alexwing.urscreen.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +43,7 @@ import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
@@ -54,6 +56,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.alexwing.urscreen.audio.AudioState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -161,6 +164,13 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
     val stats by vm.stats.collectAsStateWithLifecycle()
     val monitor by vm.monitor.collectAsStateWithLifecycle()
     val monitorCount by vm.monitorCount.collectAsStateWithLifecycle()
+    val audio by vm.audio.collectAsStateWithLifecycle()
+
+    // Si el audio no se puede dar, se dice por qué; el icono queda tachado en rojo hasta que se reintente.
+    val context = LocalContext.current
+    LaunchedEffect(audio) {
+        (audio as? AudioState.Unavailable)?.let { Toast.makeText(context, it.reason, Toast.LENGTH_LONG).show() }
+    }
 
     val frameRef = rememberUpdatedState(frame)
     val transformState = remember { mutableStateOf(ViewTransform()) }
@@ -320,11 +330,13 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
             monitor = monitor,
             monitorCount = monitorCount,
             keyboardOpen = keyboardOpen,
+            audio = audio,
             offset = barOffset,
             onOffsetChange = { barOffset = it },
             viewSize = viewSize,
             onMonitor = vm::selectMonitor,
             onToggleKeyboard = { keyboardOpen = !keyboardOpen },
+            onToggleAudio = vm::toggleAudio,
             onDisconnect = vm::disconnect,
             modifier = Modifier.align(Alignment.TopCenter),
         )

@@ -1,5 +1,7 @@
 package com.alexwing.urscreen.protocol
 
+import java.util.Base64
+
 /** Valores del campo `Action`, comunes a la web y al TCP. */
 object UrAction {
     const val HANDSHAKE = 0
@@ -33,6 +35,12 @@ class UrFrame(
     val cursorY: Int?,
 )
 
+/** Formato del audio que va a mandar el complemento del PC: PCM de 16 bits intercalado. */
+class AudioFormatInfo(val sampleRate: Int, val channels: Int, val bits: Int)
+
+/** Trozos de audio seguidos tal como llegan del complemento ([AudioChunks][com.alexwing.urscreen.audio.AudioChunks] los separa). */
+class AudioBlob(val data: ByteArray, val firstSeq: Int, val count: Int)
+
 /**
  * Constructores de los paquetes que envía el cliente. Los campos van en orden alfabético, como hace la
  * app oficial, y los tests comprueban que salen byte a byte iguales a los capturados.
@@ -41,6 +49,9 @@ object UrMessages {
     const val PROTOCOL_VERSION = 10
     const val SCREEN_REMOTE = "Unified.Screen"
     const val INPUT_REMOTE = "Core.Input"
+
+    /** Remote propio (carpeta `server/URScreenAudio` del repositorio) que instala el usuario en el PC: el servidor no trae audio. */
+    const val AUDIO_REMOTE = "URScreen.Audio"
 
     fun handshake(source: String, clientNonce: String) = urObject {
         byte("Action", UrAction.HANDSHAKE)
@@ -171,6 +182,43 @@ object UrMessages {
     fun scroll(source: String, amount: Int) = runAction(
         source, SCREEN_REMOTE, "Vert", INPUT_REMOTE, listOf("Amount" to amount.toString()),
     )
+
+    /**
+     * Pide al complemento que empiece a mandar el audio del PC. `factor` divide la frecuencia del dispositivo
+     * (2: 48 kHz pasan a 24 kHz) y `chunkMs` es lo que dura cada trozo.
+     */
+    fun audioStart(source: String, factor: Int = 2, chunkMs: Int = 20) = runAction(
+        source, AUDIO_REMOTE, "start", null,
+        listOf("factor" to factor.toString(), "chunk" to chunkMs.toString()),
+    )
+
+    fun audioStop(source: String) = runAction(source, AUDIO_REMOTE, "stop", null, listOf("why" to "user"))
+
+    /** Formato del audio, que el complemento anuncia al empezar (`audio_format`, texto `"24000 2 16"`), o `null`. */
+    fun parseAudioFormat(packet: UrObject): AudioFormatInfo? {
+        val control = packet.obj("Layout")?.list("Controls")?.firstOrNull { it.string("ID") == "audio_format" } ?: return null
+        val parts = control.string("Text")?.trim()?.split(' ')?.mapNotNull { it.toIntOrNull() } ?: return null
+        return if (parts.size == 3 && parts[0] > 0 && parts[1] in 1..2 && parts[2] == 16) AudioFormatInfo(parts[0], parts[1], parts[2]) else null
+    }
+
+    /**
+     * Trozos de audio de un paquete (control `audio`, en base64 dentro de `Text`), o `null` si no los lleva o el texto
+     * no es base64 válido. Van como texto porque la propiedad binaria `Image` el servidor la trata como ruta o URI.
+     */
+    fun parseAudio(packet: UrObject): AudioBlob? {
+        val control = packet.obj("Layout")?.list("Controls")?.firstOrNull { it.string("ID") == "audio" } ?: return null
+        val text = control.string("Text") ?: return null
+        val data = try {
+            Base64.getDecoder().decode(text)
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
+        return AudioBlob(data, control.int("X") ?: 0, control.int("Y") ?: 0)
+    }
+
+    /** ¿Lleva el paquete el latido que el complemento manda cada segundo (control `audio_alive`)? */
+    fun isAudioAlive(packet: UrObject): Boolean =
+        packet.obj("Layout")?.list("Controls")?.any { it.string("ID") == "audio_alive" } == true
 
     /** Número de monitores que anuncia el servidor, o `null` si el paquete no lo lleva. */
     fun parseMonitorCount(packet: UrObject): Int? {

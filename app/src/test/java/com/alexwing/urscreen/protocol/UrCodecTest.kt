@@ -110,6 +110,58 @@ class UrCodecTest {
         assertNull(UrMessages.parseFrame(decoded("s_hash")))
     }
 
+    private fun audioPacket(vararg controls: UrObjectBuilder.() -> Unit) = UrCodec.decode(
+        UrCodec.encode(urObject { obj("Layout") { list("Controls") { for (c in controls) item(c) } } }),
+    )
+
+    @Test
+    fun `el audio de un paquete se saca del control audio con sus bytes intactos`() {
+        val all = ByteArray(256) { it.toByte() } // los 256 valores: el base64 los lleva todos
+        val text = java.util.Base64.getEncoder().encodeToString(all)
+        val blob = UrMessages.parseAudio(audioPacket({ str("ID", "audio"); str("Text", text); int("X", 41); int("Y", 3) }))!!
+        assertArrayEquals(all, blob.data)
+        assertEquals(41, blob.firstSeq)
+        assertEquals(3, blob.count)
+    }
+
+    @Test
+    fun `un paquete sin el control audio o con texto que no es base64 no lleva audio`() {
+        assertNull(UrMessages.parseAudio(audioPacket({ str("ID", "back"); str("Text", "AQID") })))
+        assertNull(UrMessages.parseAudio(audioPacket({ str("ID", "audio"); bin("Image", byteArrayOf(1)) })))
+        assertNull(UrMessages.parseAudio(audioPacket({ str("ID", "audio"); str("Text", "esto no es base64 !!") })))
+        assertNull(UrMessages.parseAudio(decoded("s_state_monitors")))
+    }
+
+    @Test
+    fun `el formato del audio se lee del texto y se rechazan los formatos que no se saben reproducir`() {
+        val ok = UrMessages.parseAudioFormat(audioPacket({ str("ID", "audio_format"); str("Text", "24000 2 16") }))!!
+        assertEquals(24000, ok.sampleRate)
+        assertEquals(2, ok.channels)
+        assertEquals(16, ok.bits)
+        for (bad in listOf("24000 2 24", "0 2 16", "24000 6 16", "24000 2", "hola")) {
+            assertNull(bad, UrMessages.parseAudioFormat(audioPacket({ str("ID", "audio_format"); str("Text", bad) })))
+        }
+        assertNull(UrMessages.parseAudioFormat(audioPacket({ str("ID", "audio_alive"); str("Text", "24000 2 16") })))
+    }
+
+    @Test
+    fun `el latido del complemento se reconoce y los demas paquetes no lo son`() {
+        assertTrue(UrMessages.isAudioAlive(audioPacket({ str("ID", "audio_alive"); str("Text", "1") })))
+        assertTrue(!UrMessages.isAudioAlive(audioPacket({ str("ID", "audio"); bin("Image", byteArrayOf(1)) })))
+        assertTrue(!UrMessages.isAudioAlive(decoded("s_hash")))
+    }
+
+    @Test
+    fun `las acciones de audio van al remote del complemento y no a Core Input`() {
+        val start = UrMessages.audioStart("android-0123456789abcdef", factor = 2, chunkMs = 20)
+        assertEquals("URScreen.Audio", start.string("ID"))
+        assertEquals("start", start.obj("Run")!!.string("Name"))
+        assertNull(start.obj("Run")!!.string("Target"))
+        val values = start.obj("Run")!!.obj("Extras")!!.list("Values")!!.associate { it.string("Key") to it.string("Value") }
+        assertEquals(mapOf<String?, String?>("factor" to "2", "chunk" to "20"), values)
+        assertEquals("stop", UrMessages.audioStop("android-0123456789abcdef").obj("Run")!!.string("Name"))
+    }
+
     @Test
     fun `un paquete truncado se rechaza con un error claro`() {
         val full = fixture("s_handshake")

@@ -7,6 +7,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.alexwing.urscreen.audio.AudioState
+import com.alexwing.urscreen.audio.AudioStreamer
 import com.alexwing.urscreen.net.UrConnection
 import com.alexwing.urscreen.net.UrSession
 import com.alexwing.urscreen.net.UrUserRequiredException
@@ -107,6 +109,21 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
 
     private var autoConnectTried = false
 
+    private val _audio = MutableStateFlow<AudioState>(AudioState.Off)
+
+    /** Estado del audio del PC: apagado, arrancando, sonando, o no disponible con su motivo. */
+    val audio: StateFlow<AudioState> = _audio
+
+    private var audioStreamer: AudioStreamer? = null
+
+    /** Cada arranque del audio lleva un número: lo que avise un streamer ya parado no debe pisar al nuevo. */
+    private var audioGeneration = 0
+
+    /** Con qué datos se abrió la conexión actual: el audio abre otra igual. Solo en memoria. */
+    private class Endpoint(val host: String, val port: Int, val password: String, val username: String?)
+
+    private var endpoint: Endpoint? = null
+
     /**
      * Ritmo de envío del ratón. El cursor de cada fotograma confirma los movimientos ya ejecutados, y con eso se
      * adapta a la velocidad del servidor. Solo se toca desde el hilo principal.
@@ -129,6 +146,10 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     private val deviceId: String = prefs.getString("device", null) ?: newDeviceId().also {
         prefs.edit().putString("device", it).apply()
     }
+
+    /** Identificador de la conexión del audio: el del dispositivo con la última cifra cambiada, para que el servidor las trate como sesiones distintas. */
+    private val audioDeviceId: String =
+        deviceId.dropLast(1) + Character.forDigit(Character.digit(deviceId.last(), 16) xor 1, 16)
 
     private var job: Job? = null
     private var connection: UrConnection? = null
@@ -164,6 +185,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         _frame.value = null
         _monitor.value = 0
         _monitorCount.value = 1
+        endpoint = Endpoint(host, port, password, username.trim().ifEmpty { null })
 
         job = viewModelScope.launch {
             val conn = UrConnection(host, port)
@@ -207,6 +229,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                         if (stuck) "\nHabía teclas o botones del ratón pulsados en el PC: se soltarán al reconectar." else "",
                 )
             } finally {
+                stopAudio()
                 if (!closedByUser) staleHeld += held // el servidor no las suelta solo
                 if (closedByUser) buttons.releaseAll() else buttons.connectionLost()
                 input?.close()
@@ -282,6 +305,32 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun setForeground(foreground: Boolean) {
         session?.setPaused(!foreground)
+        if (!foreground) stopAudio() // sin la app delante Android puede cortar la red en cualquier momento: mejor apagarlo
+    }
+
+    /** Enciende el audio si está apagado o falló, y lo apaga si está sonando o arrancando. */
+    fun toggleAudio() {
+        if (_audio.value is AudioState.Starting || _audio.value is AudioState.On) stopAudio() else startAudio()
+    }
+
+    private fun startAudio() {
+        val e = endpoint ?: return
+        if (_state.value !is ConnectionState.Connected) return
+        audioStreamer?.stop()
+        val generation = ++audioGeneration
+        val streamer = AudioStreamer(
+            e.host, e.port, audioDeviceId, e.password, e.username, viewModelScope,
+        ) { state -> if (generation == audioGeneration) _audio.value = state }
+        audioStreamer = streamer
+        _audio.value = AudioState.Starting
+        streamer.start()
+    }
+
+    private fun stopAudio() {
+        audioGeneration++
+        audioStreamer?.stop()
+        audioStreamer = null
+        _audio.value = AudioState.Off
     }
 
     /** Clic izquierdo en (x, y), en píxeles del monitor que se está viendo. */
@@ -378,6 +427,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        audioStreamer?.stop()
         connection?.close()
         job?.cancel()
     }
