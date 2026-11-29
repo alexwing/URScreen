@@ -29,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -53,6 +54,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /** Cuánto hay que arrastrar tres dedos para que la rueda avance un paso. */
 private val ScrollPerNotch = 24.dp
@@ -141,6 +145,13 @@ private fun ConnectForm(vm: ViewerViewModel, state: ConnectionState) {
         if (state is ConnectionState.Failed) {
             Text(state.message, color = MaterialTheme.colorScheme.error)
         }
+        val rememberFailed by vm.rememberFailed.collectAsStateWithLifecycle()
+        if (rememberFailed) {
+            Text(
+                "Este dispositivo no ha podido guardar la contraseña de forma segura: habrá que escribirla en cada arranque.",
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
     }
 }
 
@@ -160,6 +171,9 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
     val keyboard = remember(vm) { KeyboardController(vm) }
     val scrollStep = with(LocalDensity.current) { ScrollPerNotch.toPx() }
     val scrollAccumulator = remember(scrollStep) { ScrollAccumulator(scrollStep) }
+    val mouseScope = rememberCoroutineScope()
+    val moveThrottle = vm.moveThrottle
+    val wheel = remember { WheelScroll() }
 
     // Al cambiar de pantalla, vista completa.
     LaunchedEffect(monitor) { transformState.value = ViewTransform() }
@@ -172,6 +186,7 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
                     keyboard.releaseAll()
+                    vm.releaseMouseButtons()
                     vm.setForeground(false)
                 }
                 Lifecycle.Event.ON_START -> vm.setForeground(true)
@@ -182,11 +197,15 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             keyboard.releaseAll()
+            vm.releaseMouseButtons()
         }
     }
 
-    val gestures = remember(vm, scrollAccumulator) {
+    val gestures = remember(vm, scrollAccumulator, mouseScope, moveThrottle, wheel) {
         object : RemoteGestureHandler {
+            /** Envío diferido de la última posición del ratón; ver [MoveThrottle]. */
+            private var trailingMove: Job? = null
+
             private fun remotePoint(position: Offset, viewSize: IntSize): SourcePoint? {
                 val f = frameRef.value ?: return null
                 val v = transformState.value.toView(position.x, position.y)
@@ -228,6 +247,41 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
                 // Dedos hacia arriba = contenido hacia arriba = rueda hacia abajo (negativa), como en una pantalla táctil.
                 vm.scroll(scrollAccumulator.add(deltaY))
             }
+
+            override fun onMouseMove(position: Offset, viewSize: IntSize) {
+                val p = remotePoint(position, viewSize) ?: return
+                val now = moveThrottle.offer(p.x, p.y)
+                if (now != null) {
+                    vm.moveCursor(now.x, now.y)
+                } else if (trailingMove?.isActive != true) {
+                    // Lo recibido dentro del intervalo se envía al acabarlo: el cursor termina donde se paró el ratón.
+                    trailingMove = mouseScope.launch {
+                        while (true) {
+                            delay(moveThrottle.waitMs() ?: break)
+                            moveThrottle.due()?.let { vm.moveCursor(it.x, it.y) }
+                        }
+                    }
+                }
+            }
+
+            override fun onMouseButton(button: String, pressed: Boolean, position: Offset, viewSize: IntSize) {
+                val p = remotePoint(position, viewSize) ?: return
+                moveThrottle.noteSent() // el botón lleva su posición; un movimiento pendiente llegaría ya viejo
+                if (pressed) vm.mouseDown(button, p.x, p.y) else vm.mouseUp(button, p.x, p.y)
+            }
+
+            override fun onMouseWheel(position: Offset, deltaY: Float, viewSize: IntSize) {
+                val notches = wheel.notches(deltaY)
+                if (notches == 0) return
+                // La rueda actúa bajo el cursor del PC: se asegura de que esté donde apunta el ratón.
+                remotePoint(position, viewSize)?.let {
+                    moveThrottle.noteSent()
+                    vm.moveCursor(it.x, it.y)
+                }
+                vm.scroll(notches)
+            }
+
+            override fun onMouseCancel() = vm.releaseMouseButtons()
         }
     }
 

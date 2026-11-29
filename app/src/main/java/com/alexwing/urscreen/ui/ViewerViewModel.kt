@@ -2,6 +2,7 @@ package com.alexwing.urscreen.ui
 
 import android.app.Application
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
@@ -91,10 +92,26 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     /** Contraseña guardada, cifrada con el Keystore del sistema. Sus métodos no lanzan. */
     private val credentials = credentialStore(app)
 
-    /** La contraseña recordada (vacía si no hay), para rellenar el formulario al abrir. */
-    val savedPassword: String = credentials.loadPassword()
+    /**
+     * La contraseña recordada (vacía si no hay), para rellenar el formulario. Se actualiza al guardar una nueva: si no,
+     * en la primera sesión tras instalar el formulario seguiría mostrando la que había al arrancar (ninguna) después
+     * de «Salir» y habría que escribirla otra vez.
+     */
+    var savedPassword: String = credentials.loadPassword()
+        private set
+
+    private val _rememberFailed = MutableStateFlow(false)
+
+    /** La contraseña aceptada por el servidor no se pudo guardar en este dispositivo (fallo del Keystore). */
+    val rememberFailed: StateFlow<Boolean> = _rememberFailed
 
     private var autoConnectTried = false
+
+    /**
+     * Ritmo de envío del ratón. El cursor de cada fotograma confirma los movimientos ya ejecutados, y con eso se
+     * adapta a la velocidad del servidor. Solo se toca desde el hilo principal.
+     */
+    val moveThrottle = MoveThrottle(fastIntervalMs = 16, clock = SystemClock::uptimeMillis)
 
     /**
      * Al abrir la app, prueba la conexión con lo guardado (dirección, puerto, usuario y contraseña). Si es correcta se
@@ -130,6 +147,9 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
      */
     private val staleHeld = LinkedHashSet<String>()
 
+    /** Botones del ratón que este cliente ha dejado pulsados en el PC; mismo trato que las teclas ([held], [staleHeld]). */
+    private val buttons = HeldButtons()
+
     /**
      * Conecta. La contraseña no se guarda en el móvil; el usuario solo se usa si el servidor trabaja con usuarios
      * (en ese caso [needsUser] pasa a `true` y el formulario lo pide).
@@ -153,11 +173,19 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                 val s = UrSession(conn, deviceId, password, username.trim().ifEmpty { null })
                 s.connect()
                 _needsUser.value = false
-                credentials.savePassword(password) // solo se recuerda una contraseña que el servidor ha aceptado
+                // Solo se recuerda una contraseña que el servidor ha aceptado. Se relee para comprobar que se puede
+                // recuperar: hay Keystores que cifran pero no descifran, y el usuario lo notaría al día siguiente.
+                credentials.savePassword(password)
+                savedPassword = credentials.loadPassword()
+                _rememberFailed.value = password.isNotEmpty() && savedPassword != password
                 session = s
-                if (staleHeld.isNotEmpty()) {
-                    s.sendAll(staleHeld.map { s.keyUpPacket(it) })
+                cursorAt = null // sesión nueva: no se sabe dónde está el cursor del PC
+                moveThrottle.reset()
+                val stale = staleHeld.map { s.keyUpPacket(it) } + buttons.staleButtons.map { s.mouseUpPacket(it) }
+                if (stale.isNotEmpty()) {
+                    s.sendAll(stale)
                     staleHeld.clear()
+                    buttons.clearStale()
                 }
                 _state.value = ConnectionState.Connected(s.serverName ?: host)
 
@@ -172,14 +200,15 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 if (e is UrUserRequiredException) _needsUser.value = true
-                val stuck = held.isNotEmpty() || staleHeld.isNotEmpty()
+                val stuck = held.isNotEmpty() || staleHeld.isNotEmpty() || buttons.anyStuck
                 _state.value = if (closedByUser) ConnectionState.Idle
                 else ConnectionState.Failed(
                     (e.message ?: e.javaClass.simpleName) +
-                        if (stuck) "\nHabía teclas pulsadas en el PC: se soltarán al reconectar." else "",
+                        if (stuck) "\nHabía teclas o botones del ratón pulsados en el PC: se soltarán al reconectar." else "",
                 )
             } finally {
                 if (!closedByUser) staleHeld += held // el servidor no las suelta solo
+                if (closedByUser) buttons.releaseAll() else buttons.connectionLost()
                 input?.close()
                 input = null
                 held.clear()
@@ -198,6 +227,9 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         var decodeNanosInWindow = 0L
         s.frames(monitor = { _monitor.value }).collect { timed ->
             if (timed.monitor != _monitor.value) return@collect // llegó tarde, tras cambiar de pantalla
+            val cx = timed.frame.cursorX
+            val cy = timed.frame.cursorY
+            if (cx != null && cy != null) moveThrottle.onCursor(cx, cy) // antes de decodificar: no depende de la imagen
             val jpeg = timed.frame.jpeg
             val decodeStart = System.nanoTime()
             val bitmap = withContext(Dispatchers.Default) {
@@ -233,12 +265,15 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         if (index == _monitor.value || index !in 0 until _monitorCount.value) return
         _monitor.value = index
         _frame.value = null
+        moveThrottle.reset() // los MoveTo enviados eran de otro monitor: su cursor no coincidiría
     }
 
     private fun enqueue(build: (UrSession) -> List<UrObject>) {
         val s = session ?: return
+        val packets = build(s)
+        if (packets.isEmpty()) return // p. ej. un movimiento que no cambia la posición
         s.noteActivity() // el escritorio va a cambiar: fotogramas a ritmo máximo
-        input?.trySend(build(s))
+        input?.trySend(packets)
     }
 
     /**
@@ -250,17 +285,52 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Clic izquierdo en (x, y), en píxeles del monitor que se está viendo. */
-    fun tap(x: Int, y: Int) = enqueue { listOf(it.moveToPacket(x, y, _monitor.value), it.clickPacket("Left")) }
+    fun tap(x: Int, y: Int) = enqueue { movePackets(it, x, y) + it.clickPacket("Left") }
 
     /** Mueve el cursor del PC a (x, y), en píxeles del monitor que se está viendo, sin hacer clic. */
-    fun moveCursor(x: Int, y: Int) = enqueue { listOf(it.moveToPacket(x, y, _monitor.value)) }
+    fun moveCursor(x: Int, y: Int) = enqueue { movePackets(it, x, y, onlyIfChanged = true) }
 
     /** Clic derecho en (x, y), en píxeles del monitor que se está viendo. */
-    fun rightClick(x: Int, y: Int) = enqueue { listOf(it.moveToPacket(x, y, _monitor.value), it.clickPacket("Right")) }
+    fun rightClick(x: Int, y: Int) = enqueue { movePackets(it, x, y) + it.clickPacket("Right") }
+
+    private data class Spot(val x: Int, val y: Int, val monitor: Int)
+
+    /** Dónde dejamos el cursor del PC la última vez, para no repetir un movimiento que no cambia nada. */
+    private var cursorAt: Spot? = null
+
+    /**
+     * El movimiento a (x, y), o nada si el cursor ya está ahí y `onlyIfChanged`. Cada acción cuesta ~40 ms al servidor
+     * (ver [MoveThrottle]): con el ratón parado, un clic o un giro de rueda no deben ir precedidos de otro `MoveTo`.
+     */
+    private fun movePackets(s: UrSession, x: Int, y: Int, onlyIfChanged: Boolean = false): List<UrObject> {
+        val spot = Spot(x, y, _monitor.value)
+        if (onlyIfChanged && cursorAt == spot) return emptyList()
+        cursorAt = spot
+        moveThrottle.recordSent(x, y)
+        return listOf(s.moveToPacket(x, y, spot.monitor))
+    }
 
     /** Rueda del ratón: pasos enteros, positivos hacia arriba (cada uno son 120 unidades de rueda). */
     fun scroll(notches: Int) {
         if (notches != 0) enqueue { listOf(it.scrollPacket(notches)) }
+    }
+
+    /** Pulsa [button] ("Left", "Right" o "Middle") en (x, y) y lo deja pulsado hasta [mouseUp]: así salen clic, doble clic y arrastre. */
+    fun mouseDown(button: String, x: Int, y: Int) {
+        if (buttons.down(button)) enqueue { movePackets(it, x, y, onlyIfChanged = true) + it.mouseDownPacket(button) }
+    }
+
+    /** Suelta [button] en (x, y), la posición final del arrastre. */
+    fun mouseUp(button: String, x: Int, y: Int) {
+        if (buttons.up(button)) enqueue { movePackets(it, x, y, onlyIfChanged = true) + it.mouseUpPacket(button) }
+    }
+
+    /** Suelta los botones del ratón que haya pulsados, donde esté el cursor del PC. */
+    fun releaseMouseButtons() {
+        val s = session
+        val names = buttons.releaseAll()
+        if (s == null || names.isEmpty()) return
+        input?.trySend(names.map { s.mouseUpPacket(it) })
     }
 
     /** Pulsa una tecla y la deja pulsada hasta [keyUp]; Windows la repite sola mientras tanto. */
@@ -289,13 +359,17 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         val s = session
         val conn = connection
         val heldNames = held.toList()
-        val release = if (s != null) heldNames.map { s.keyUpPacket(it) } else emptyList()
+        val buttonNames = buttons.releaseAll()
+        val release = if (s != null) heldNames.map { s.keyUpPacket(it) } + buttonNames.map { s.mouseUpPacket(it) } else emptyList()
         held.clear()
         viewModelScope.launch {
-            // Antes de cortar, se sueltan las teclas: si no, el PC las dejaría pulsadas.
+            // Antes de cortar, se sueltan las teclas y los botones: si no, el PC las dejaría pulsadas.
             if (s != null && release.isNotEmpty()) {
                 val sent = runCatching { withTimeout(1_000) { s.sendAll(release) } }
-                if (sent.isFailure) staleHeld += heldNames
+                if (sent.isFailure) {
+                    staleHeld += heldNames
+                    buttons.addStale(buttonNames)
+                }
             }
             // La lectura bloqueante no responde a la cancelación: hay que cerrar el socket.
             conn?.close()

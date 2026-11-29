@@ -42,7 +42,9 @@ se use. Requiere Android 8.0 (API 26) o superior y el servidor de Unified Remote
 6. Barra de controles de solo iconos (selector de pantalla si el PC tiene más de un monitor, teclado, salir), centrada
    y pegada arriba, en pantalla completa. Se mueve agarrándola por el asa de la izquierda (puntos y fps).
    El Intro del teclado es una sola tecla en forma de L, como en un teclado ISO.
-7. Al abrir, prueba la conexión con lo guardado (dirección, puerto, usuario y contraseña); si es correcta entra directamente
+7. Teclado y ratón físicos (Bluetooth o USB): las teclas llegan al PC con los mismos nombres que usa el teclado en
+   pantalla, y el ratón mueve el cursor del PC, con rueda, botones izquierdo, derecho y central, y arrastrar y soltar.
+8. Al abrir, prueba la conexión con lo guardado (dirección, puerto, usuario y contraseña); si es correcta entra directamente
    al escritorio y, si no, deja el formulario relleno con el motivo. Tras «Salir» no se vuelve a conectar solo.
 
 ## Seguridad
@@ -148,6 +150,15 @@ posición. Sus efectos, medidos con una ventana de prueba que registra todo lo q
   con `LiveStressTest`). Para ganar margen se puede subir `GDIProcessHandleQuota` en el registro de Windows hasta 65536
   (requiere administrador y reiniciar): `tools/subir-limite-gdi.ps1`; `tools/medir-gdi-unified.ps1` muestra cuánto
   queda.
+- **La velocidad a la que el servidor ejecuta acciones de entrada depende del temporizador de Windows** (probable, no
+  confirmado): con resolución de 15,6 ms cada `MoveTo`, `MouseDown`, `Vert`... tarda ~40 ms (unas 25 por segundo), con
+  o sin fotogramas de por medio; con 1 ms (algo abierto que la suba, como un navegador) aguanta más de 60/s. Medido
+  con un ratón inyectado: 182 movimientos mandados en 3 s tardaban 7 s en llegar al cursor en el caso lento, y `MoveTo`,
+  `MoveToPx` y `MoveBy` van igual en el rápido. Mandar más de lo que aguanta solo crea una cola y el cursor va
+  retrasado varios segundos. Por eso el movimiento del ratón se adapta (`MoveThrottle`): cada fotograma trae la
+  posición real del cursor del PC (control `cursor`), con lo que se sabe cuántos `MoveTo` ha ejecutado ya el
+  servidor; mientras vaya al día se envía cada 16 ms (hasta 4 sin confirmar) y si se retrasa baja a 16 envíos por
+  segundo. Un clic o un giro de rueda no repiten el `MoveTo` si el cursor ya está ahí.
 
 ## Formato del paquete
 

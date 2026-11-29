@@ -1,13 +1,20 @@
 package com.alexwing.urscreen.ui
 
 import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerInputChange
+import androidx.compose.ui.input.pointer.PointerInputScope
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.isTertiaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,6 +43,18 @@ interface RemoteGestureHandler {
      * Se consulta al decidir qué gesto es, al empezar.
      */
     val twoFingerScroll: Boolean
+
+    /** Ratón físico: el puntero se mueve, con o sin botón pulsado. */
+    fun onMouseMove(position: Offset, viewSize: IntSize)
+
+    /** Ratón físico: [button] ("Left", "Right" o "Middle") se pulsa o se suelta con el puntero en [position]. */
+    fun onMouseButton(button: String, pressed: Boolean, position: Offset, viewSize: IntSize)
+
+    /** Ratón físico: rueda en [position]; `deltaY` es el `scrollDelta.y` de Compose (positivo = hacia abajo). */
+    fun onMouseWheel(position: Offset, deltaY: Float, viewSize: IntSize)
+
+    /** Se acaba la escucha del ratón (Compose cancela el gesto o sale de pantalla): hay que soltar lo que siga pulsado. */
+    fun onMouseCancel()
 }
 
 object RemoteGestures {
@@ -56,10 +75,42 @@ private enum class Phase { Pending, Tap, Drag, Multi }
  * Con varios dedos se espera a ver qué hacen: si llega un tercero antes de que los dos primeros se muevan más
  * allá del umbral de toque, es rueda; con dos, [classifyTwoFingers] decide entre zoom/desplazamiento y rueda. Una
  * vez elegido el modo se mantiene hasta que se levantan todos los dedos.
+ *
+ * Un ratón físico ([PointerType.Mouse]) va por su propia ruta ([trackMouse]) y el reconocedor táctil lo ignora.
  */
-fun Modifier.remoteGestures(handler: RemoteGestureHandler): Modifier = pointerInput(handler) {
+fun Modifier.remoteGestures(handler: RemoteGestureHandler): Modifier = this
+    .pointerInput(handler) {
+        awaitPointerEventScope { trackMouse(handler) }
+    }
+    .pointerInput(handler) { trackTouch(handler) }
+
+/** Ratón físico: movimiento, botones y rueda se pasan al [handler] tal cual; la lógica de clic y arrastre está en él. */
+private suspend fun AwaitPointerEventScope.trackMouse(handler: RemoteGestureHandler) {
+    val buttons = MouseButtonTracker()
+    try {
+        while (true) {
+            val event = awaitPointerEvent()
+            val mouse = event.changes.firstOrNull { it.type == PointerType.Mouse } ?: continue
+            if (event.type == PointerEventType.Scroll) {
+                handler.onMouseWheel(mouse.position, mouse.scrollDelta.y, size)
+                continue
+            }
+            if (event.type == PointerEventType.Exit) continue
+            val changes = buttons.update(
+                event.buttons.isPrimaryPressed, event.buttons.isSecondaryPressed, event.buttons.isTertiaryPressed,
+            )
+            if (changes.isEmpty()) handler.onMouseMove(mouse.position, size)
+            else changes.forEach { handler.onMouseButton(it.button, it.pressed, mouse.position, size) }
+        }
+    } finally {
+        // Si Compose cancela el gesto con un botón pulsado, el PC no debe quedarse con él pulsado.
+        handler.onMouseCancel()
+    }
+}
+
+private suspend fun PointerInputScope.trackTouch(handler: RemoteGestureHandler) {
     awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
+        val down = awaitTouchDown()
         val slop = viewConfiguration.touchSlop
         var phase = Phase.Pending
 
@@ -93,6 +144,14 @@ fun Modifier.remoteGestures(handler: RemoteGestureHandler): Modifier = pointerIn
             else -> Unit
         }
         awaitAllUp()
+    }
+}
+
+/** Como `awaitFirstDown`, pero sin contar el ratón: solo un toque de dedo (o lápiz) abre un gesto táctil. */
+private suspend fun AwaitPointerEventScope.awaitTouchDown(): PointerInputChange {
+    while (true) {
+        val touches = awaitPointerEvent().changes.filter { it.type != PointerType.Mouse }
+        if (touches.isNotEmpty() && touches.all { it.changedToDownIgnoreConsumed() }) return touches.first()
     }
 }
 

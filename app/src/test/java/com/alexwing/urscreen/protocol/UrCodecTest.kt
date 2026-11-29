@@ -91,6 +91,20 @@ class UrCodecTest {
     }
 
     @Test
+    fun `un fotograma sin control cursor trae el cursor a null`() {
+        val packet = urObject {
+            obj("Layout") {
+                list("Controls") {
+                    item { str("ID", "back"); bin("Image", byteArrayOf(1, 2, 3)); int("W", 10); int("H", 10); int("X", 0); int("Y", 0) }
+                }
+            }
+        }
+        val frame = UrMessages.parseFrame(UrCodec.decode(UrCodec.encode(packet)))!!
+        assertNull(frame.cursorX)
+        assertNull(frame.cursorY)
+    }
+
+    @Test
     fun `un paquete sin imagen no es un fotograma`() {
         assertNull(UrMessages.parseFrame(decoded("s_state_monitors")))
         assertNull(UrMessages.parseFrame(decoded("s_hash")))

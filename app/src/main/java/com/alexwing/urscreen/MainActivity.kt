@@ -1,6 +1,8 @@
 package com.alexwing.urscreen
 
 import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -14,6 +16,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.alexwing.urscreen.ui.ConnectionState
+import com.alexwing.urscreen.ui.HardwareKeys
 import com.alexwing.urscreen.ui.ViewerScreen
 import com.alexwing.urscreen.ui.ViewerViewModel
 
@@ -35,5 +39,24 @@ class MainActivity : ComponentActivity() {
                 Surface { ViewerScreen(viewModel) }
             }
         }
+    }
+
+    /**
+     * Un teclado Bluetooth escribe en el PC remoto solo con sesión abierta. Fuera de sesión (formulario de conexión)
+     * o con cualquier otra tecla, el evento sigue su camino normal.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val fisico = (event.source and InputDevice.SOURCE_KEYBOARD) != 0 && event.device?.isVirtual != true
+        val enSesion = viewModel.state.value is ConnectionState.Connected
+        val name = HardwareKeys.nameFor(event.scanCode, event.keyCode)
+        if (!fisico || !enSesion || name == null) return super.dispatchKeyEvent(event)
+
+        when (event.action) {
+            // Windows repite la tecla sola mientras está pulsada: los repetidos del sistema se consumen sin reenviar.
+            KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) viewModel.keyDown(name)
+            KeyEvent.ACTION_UP -> viewModel.keyUp(name)
+            else -> return super.dispatchKeyEvent(event)
+        }
+        return true
     }
 }
