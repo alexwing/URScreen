@@ -73,6 +73,11 @@ class UrConnection(
         UrCodec.decodeBody(body)
     }
 
+    /** Cambia el tiempo máximo de espera de una lectura (0 = sin límite). Solo tiene efecto tras [open]. */
+    fun setReadTimeout(ms: Int) {
+        runCatching { socket.soTimeout = ms }
+    }
+
     override fun close() {
         runCatching { socket.close() }
     }

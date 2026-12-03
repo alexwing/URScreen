@@ -45,10 +45,20 @@ se use. Requiere Android 8.0 (API 26) o superior y el servidor de Unified Remote
 7. Teclado y ratón físicos (Bluetooth o USB): las teclas llegan al PC con los mismos nombres que usa el teclado en
    pantalla, y el ratón mueve el cursor del PC, con rueda, botones izquierdo, derecho y central, y arrastrar y soltar.
 8. Al abrir, prueba la conexión con lo guardado (dirección, puerto, usuario y contraseña); si es correcta entra directamente
-   al escritorio y, si no, deja el formulario relleno con el motivo. Tras «Salir» no se vuelve a conectar solo.
+   al escritorio (con un «Conectando…» en vez del formulario mientras prueba) y, si no, deja el formulario relleno con el
+   motivo. Tras «Salir» no se vuelve a conectar solo. Si Android corta la conexión con la app en segundo plano (algunos
+   dispositivos lo hacen a los ~10 s), al volver **reconecta sola sin pasar por el formulario**: sigue viéndose el último
+   fotograma con un aviso «Reconectando…» (hasta 3 intentos), y vuelve a **la pantalla del PC que se estaba viendo**, que
+   además se recuerda entre ejecuciones para el mismo PC.
 9. Audio del PC (icono del altavoz de la barra, apagado por defecto): suena en el dispositivo lo que suena en el PC.
    **Necesita un complemento en el PC**, porque el servidor de Unified Remote no transmite audio; ver el apartado
    siguiente. Se apaga solo al pasar la app a segundo plano, al salir o al perder la conexión.
+10. Portapapeles compartido con el PC (icono de la tablilla de la barra, apagado hasta que lo enciendes y luego se
+    recuerda): lo que copias en el PC se puede pegar en el dispositivo y al revés. **Necesita otro complemento en el PC**
+    (apartado «Portapapeles: el complemento»). Pasan **texto, imágenes y ficheros** (hasta 50 MB; el texto, 1 MB). Lo
+    copiado en el PC llega solo; lo copiado en el dispositivo se manda al volver a la app (Android solo deja leer el
+    portapapeles a la ventana que tiene el foco). El botón de la flecha hacia arriba manda ficheros elegidos en el
+    selector al portapapeles del PC. La sincronización se para al pasar la app a segundo plano y se reactiva sola al volver.
 
 ## Audio del PC: el complemento
 
@@ -76,6 +86,35 @@ Cómo funciona:
   un `AudioTrack` de latencia baja. Medido contra un servidor real: 50 trozos/s, ninguno perdido ni descartado, ningún
   corte de la pista en 20 s, y huecos de hasta ~130 ms entre envíos.
 - Como el resto del protocolo, **el audio viaja sin cifrar**; úsalo en una red de confianza o por VPN.
+
+## Portapapeles: el complemento
+
+Igual que el audio, el servidor de Unified Remote no tiene API de portapapeles en Lua (ni para leerlo ni, salvo un
+`echo | clip` frágil, para escribirlo), así que lo hace un remote propio, `URScreen.Clipboard`, con un programa auxiliar:
+
+```
+powershell -ExecutionPolicy Bypass -File server\URScreenClipboard\Install.ps1
+```
+
+Compila `UrClipboard.cs` con el compilador de C# de Windows, copia el remote a
+`%ProgramData%\Unified Remote\Remotes\Custom\URScreenClipboard` y **hay que reiniciar el servidor de Unified Remote**. `-Quitar`
+lo desinstala. Si el PC no lo tiene, el icono se pone rojo a los 4 s y lo dice.
+
+- `UrClipboard.exe` es un único proceso con una ventana oculta que escucha el portapapeles (`AddClipboardFormatListener`).
+  Lee ficheros > texto > imagen, ignora lo que el programa que lo copió marca como sensible (los gestores de contraseñas
+  usan `ExcludeClipboardContentFromMonitorProcessing`), no devuelve lo que acaba de poner él (anti-eco por hash) y, si el
+  portapapeles lo tiene bloqueado otra aplicación, reintenta. Nunca escribe el contenido en ningún log, solo tamaños y
+  hash corto.
+- Cada elemento viaja como un `payload` con su SHA-256: texto en UTF-8, imagen en PNG, y los ficheros (también carpetas)
+  en un ZIP. Se corta en trozos de 48 KiB en base64, por la misma conexión autenticada del puerto 9800 (la app abre una
+  tercera conexión con otro identificador de dispositivo). El protocolo entero está en
+  [`server/URScreenClipboard/PROTOCOLO.md`](server/URScreenClipboard/PROTOCOLO.md).
+- En el dispositivo, lo recibido se pone en el portapapeles: el texto tal cual (con saltos LF), la imagen y los ficheros
+  como `content://` de un `FileProvider`, de modo que se pueden pegar en cualquier app que acepte imágenes o ficheros.
+  Los ficheros además se guardan en **Descargas/UR Screen** (Android 10 o posterior).
+- Los nombres de los ficheros que llegan por la red se sanean (sin `..`, rutas absolutas ni letras de unidad, ni caracteres
+  o nombres reservados de Windows) y la descompresión tiene tope de tamaño y de número de entradas (contra *zip bombs*).
+- **El portapapeles viaja sin cifrar** y puede llevar contraseñas copiadas: enciéndelo solo en una red de confianza.
 
 ## Seguridad
 
@@ -137,6 +176,10 @@ app/src/main/java/com/alexwing/urscreen/
   audio/AudioChunks.kt     separa los trozos [seq][bytes][PCM] que manda el complemento
   audio/JitterQueue.kt     cola con precarga que absorbe la irregularidad de la red (lógica pura, probada)
   audio/PcmPlayer.kt       AudioTrack en su propio hilo
+  clipboard/ClipboardSync.kt   tercera conexión: carga URScreen.Clipboard, manda y recibe elementos
+  clipboard/DeviceClipboard.kt portapapeles de Android: leer texto, imágenes y ficheros; ponerlos (FileProvider, Descargas)
+  clipboard/ClipAssembler.kt   monta el elemento que llega trozo a trozo y comprueba su SHA-256 (lógica pura, probada)
+  clipboard/ClipChunker.kt, ClipZip.kt, ClipHead.kt, EchoGuard.kt   troceado, ZIP seguro, cabeceras y anti-eco (probados)
   security/                contraseña cifrada: SecretBox (AES-GCM), KeystoreKey, CredentialStore
   ui/ViewerViewModel.kt    estado, conexión automática, decodificado JPEG, cola ordenada de entrada, teclas, monitor
   ui/ViewerScreen.kt       formulario de conexión y visor (Compose)
@@ -152,6 +195,7 @@ app/src/main/java/com/alexwing/urscreen/
   ui/WindowOffset.kt       límites al arrastrar la ventana del teclado y la barra
 tools/                     scripts de PowerShell: medir los objetos GDI del servidor y subir su límite
 server/URScreenAudio/      complemento de audio para el PC: remote Lua, capturador en C# e instalador
+server/URScreenClipboard/  complemento de portapapeles para el PC: remote Lua, programa auxiliar en C#, instalador y PROTOCOLO.md
 ```
 
 ## Lo que se sabe del servidor (comprobado contra uno real)
@@ -205,6 +249,16 @@ posición. Sus efectos, medidos con una ventana de prueba que registra todo lo q
   - `libs.fs.read` y `fs.write` conservan los bytes (probado con los 256 valores); `libs.fs.temp()` crea una carpeta
     distinta en cada llamada, y `libs.timer.time()` devuelve milisegundos.
   - Un temporizador de 30 ms se ejecuta cada ~33 ms, con huecos de hasta ~130 ms.
+  - **Cuando el cliente desaparece sin cerrar el socket** (Android corta la red de una app en segundo plano) el servidor
+    no avisa al remote (`events.blur` no se dispara): sus temporizadores siguen y cada `server.update` falla con
+    `Invalid socket` una vez por vuelta. Con la conexión siguiente el servidor llegó a bloquearse
+    (`potential deadlock at Manager::receiveFromConnection`, sockets en `CLOSE_WAIT`, conexiones nuevas colgadas hasta
+    reiniciarlo). Pasó con el remote de portapapeles cuando la app se quedaba en segundo plano con la sesión abierta; por
+    eso ese remote no manda latidos (los manda la app con `ping`), solo envía cuando hay algo del PC que contar y la app
+    lo para antes de pasar a segundo plano. El de audio, que manda datos cada 30 ms, tiene el riesgo teórico si la red se
+    cae con el audio sonando; la app ya lo apaga al pasar a segundo plano.
+  - El portapapeles de Windows es de la sesión interactiva: el servidor corre en la sesión del usuario (no es un
+    servicio), así que un programa lanzado desde un remote ve el mismo portapapeles.
 
 ## Formato del paquete
 

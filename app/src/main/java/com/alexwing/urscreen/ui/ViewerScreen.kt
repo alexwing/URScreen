@@ -3,7 +3,11 @@ package com.alexwing.urscreen.ui
 import android.widget.Toast
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -45,6 +49,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -57,6 +62,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.alexwing.urscreen.audio.AudioState
+import com.alexwing.urscreen.clipboard.ClipboardState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -68,9 +74,26 @@ private val ScrollPerNotch = 24.dp
 @Composable
 fun ViewerScreen(vm: ViewerViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
-    when (val s = state) {
-        is ConnectionState.Connected -> ViewerContent(vm, s.serverName)
-        else -> ConnectForm(vm, s)
+    val autoConnecting by vm.autoConnecting.collectAsStateWithLifecycle()
+    // Conectado y reconectando son el mismo escritorio: una sola llamada, para que el zoom, el teclado y la barra no se
+    // pierdan en el cambio de uno a otro.
+    val serverName = (state as? ConnectionState.Connected)?.serverName ?: (state as? ConnectionState.Reconnecting)?.serverName
+    when {
+        serverName != null -> ViewerContent(vm, serverName, reconnecting = state is ConnectionState.Reconnecting)
+        // Al abrir la app con una conexión guardada no se enseña el formulario mientras se prueba.
+        autoConnecting && state is ConnectionState.Connecting -> ConnectingScreen(vm.lastHost)
+        else -> ConnectForm(vm, state)
+    }
+}
+
+@Composable
+private fun ConnectingScreen(host: String) {
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(12.dp))
+            Text("Conectando con $host…", color = Color.White.copy(alpha = 0.8f))
+        }
     }
 }
 
@@ -159,7 +182,7 @@ private fun ConnectForm(vm: ViewerViewModel, state: ConnectionState) {
 }
 
 @Composable
-private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
+private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting: Boolean) {
     val frame by vm.frame.collectAsStateWithLifecycle()
     val stats by vm.stats.collectAsStateWithLifecycle()
     val monitor by vm.monitor.collectAsStateWithLifecycle()
@@ -170,6 +193,24 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
     val context = LocalContext.current
     LaunchedEffect(audio) {
         (audio as? AudioState.Unavailable)?.let { Toast.makeText(context, it.reason, Toast.LENGTH_LONG).show() }
+    }
+
+    // Igual con el portapapeles, y además se enseñan sus avisos (algo que no se pudo pasar, tope de tamaño...).
+    val clipboard by vm.clipboard.collectAsStateWithLifecycle()
+    LaunchedEffect(clipboard) {
+        (clipboard as? ClipboardState.Unavailable)?.let { Toast.makeText(context, it.reason, Toast.LENGTH_LONG).show() }
+    }
+    LaunchedEffect(Unit) {
+        vm.clipboardNotices.collect { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+    }
+    // Android solo deja leer el portapapeles a la ventana que tiene el foco: al recuperarlo, lo copiado fuera de la
+    // app se manda al PC.
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(windowFocused) { vm.onWindowFocus(windowFocused) }
+
+    // Selector de ficheros para mandarlos al PC.
+    val pickFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) vm.sendFiles(uris)
     }
 
     val frameRef = rememberUpdatedState(frame)
@@ -331,15 +372,34 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String) {
             monitorCount = monitorCount,
             keyboardOpen = keyboardOpen,
             audio = audio,
+            clipboard = clipboard,
             offset = barOffset,
             onOffsetChange = { barOffset = it },
             viewSize = viewSize,
             onMonitor = vm::selectMonitor,
             onToggleKeyboard = { keyboardOpen = !keyboardOpen },
             onToggleAudio = vm::toggleAudio,
+            onToggleClipboard = vm::toggleClipboard,
+            onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
             onDisconnect = vm::disconnect,
             modifier = Modifier.align(Alignment.TopCenter),
         )
+
+        if (reconnecting) {
+            // Se sigue viendo el último fotograma del escritorio; esto solo avisa de que se está recuperando la conexión.
+            Row(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xB3000000))
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = Color.White)
+                Spacer(Modifier.width(10.dp))
+                Text("Reconectando…", color = Color.White)
+            }
+        }
 
         if (keyboardOpen) {
             FloatingKeyboard(

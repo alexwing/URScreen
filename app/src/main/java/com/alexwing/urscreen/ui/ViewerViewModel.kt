@@ -3,12 +3,23 @@ package com.alexwing.urscreen.ui
 import android.app.Application
 import android.graphics.BitmapFactory
 import android.os.SystemClock
+import android.util.Log
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.alexwing.urscreen.audio.AudioState
 import com.alexwing.urscreen.audio.AudioStreamer
+import com.alexwing.urscreen.clipboard.ApplyResult
+import com.alexwing.urscreen.clipboard.ClipHash
+import com.alexwing.urscreen.clipboard.ClipItem
+import com.alexwing.urscreen.clipboard.ClipKind
+import com.alexwing.urscreen.clipboard.ClipLimits
+import com.alexwing.urscreen.clipboard.ClipRead
+import com.alexwing.urscreen.clipboard.ClipboardState
+import com.alexwing.urscreen.clipboard.ClipboardSync
+import com.alexwing.urscreen.clipboard.DeviceClipboard
+import com.alexwing.urscreen.net.UrAuthException
 import com.alexwing.urscreen.net.UrConnection
 import com.alexwing.urscreen.net.UrSession
 import com.alexwing.urscreen.net.UrUserRequiredException
@@ -19,7 +30,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -31,6 +45,9 @@ sealed interface ConnectionState {
     data object Idle : ConnectionState
     data object Connecting : ConnectionState
     data class Connected(val serverName: String) : ConnectionState
+
+    /** La conexión se cortó (p. ej. Android la cortó con la app en segundo plano) y se está recuperando: se sigue enseñando el escritorio. */
+    data class Reconnecting(val serverName: String) : ConnectionState
     data class Failed(val message: String) : ConnectionState
 }
 
@@ -124,6 +141,40 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
 
     private var endpoint: Endpoint? = null
 
+    private val deviceClipboard = DeviceClipboard(app)
+
+    private val _clipboard = MutableStateFlow<ClipboardState>(ClipboardState.Off)
+
+    /** Estado de la sincronización del portapapeles con el PC: apagada, arrancando, activa, o no disponible con su motivo. */
+    val clipboard: StateFlow<ClipboardState> = _clipboard
+
+    private val _clipboardNotices = MutableSharedFlow<String>(extraBufferCapacity = 8)
+
+    /** Avisos de la sincronización del portapapeles para enseñar al usuario (algo recibido, algo que no se pudo copiar). */
+    val clipboardNotices: SharedFlow<String> = _clipboardNotices
+
+    /** El usuario la quiere encendida: se recuerda entre ejecuciones y se reactiva sola al conectar y al volver a la app. */
+    private var clipboardWanted = prefs.getBoolean("clipboard_sync", false)
+
+    private var clipSync: ClipboardSync? = null
+    private var clipGeneration = 0
+
+    /** Marca temporal del portapapeles del dispositivo la última vez que se miró (o que se escribió desde el PC). */
+    private var lastDeviceStamp = 0L
+
+    /** Hash de lo último que se mandó al PC y de lo último que llegó de él: sirven para no repetir ni devolver el eco. */
+    private var lastSentHash: String? = null
+    private var lastAppliedHash: String? = null
+
+    /** Se pidió mirar el portapapeles del dispositivo antes de que la sincronización (o la ventana) estuviera lista. */
+    private var pendingDeviceSync = false
+
+    /** La ventana de la app tiene el foco: solo entonces Android deja leer el portapapeles. */
+    private var windowFocused = false
+
+    /** Ficheros ya leídos (del selector) que esperan a que la sincronización esté lista para mandarse. */
+    private var pendingOutgoing: ClipItem? = null
+
     /**
      * Ritmo de envío del ratón. El cursor de cada fotograma confirma los movimientos ya ejecutados, y con eso se
      * adapta a la velocidad del servidor. Solo se toca desde el hilo principal.
@@ -140,6 +191,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
         autoConnectTried = true
         val host = lastHost
         if (host.isEmpty() || _state.value !is ConnectionState.Idle) return
+        _autoConnecting.value = true
         connect(host, lastPort, savedPassword, lastUser)
     }
 
@@ -151,10 +203,34 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     private val audioDeviceId: String =
         deviceId.dropLast(1) + Character.forDigit(Character.digit(deviceId.last(), 16) xor 1, 16)
 
+    /** Igual para el portapapeles, con otra cifra distinta de la del audio. */
+    private val clipboardDeviceId: String =
+        deviceId.dropLast(1) + Character.forDigit(Character.digit(deviceId.last(), 16) xor 2, 16)
+
     private var job: Job? = null
     private var connection: UrConnection? = null
     private var session: UrSession? = null
     private var closedByUser = false
+
+    /** La conexión estaba establecida y se cortó sin que el usuario saliera. Solo se toca desde el hilo principal. */
+    private var connectionLost = false
+
+    /** Nombre del servidor de la última conexión establecida: es lo que se sigue enseñando mientras se reconecta. */
+    private var lastServerName = ""
+
+    /** Pantalla que se quiere ver y que hasta el primer fotograma no se sabe si existe (ver el comentario en [connect]). */
+    private var pendingMonitor: Int? = null
+
+    private val _autoConnecting = MutableStateFlow(false)
+
+    /** Se está probando la conexión guardada al abrir la app: la pantalla enseña «Conectando…» y no el formulario. */
+    val autoConnecting: StateFlow<Boolean> = _autoConnecting
+    private var foreground = true
+    private var foregroundAt = 0L
+    private var backgroundAt = 0L
+
+    /** Reintentos automáticos que quedan tras la última vuelta a primer plano. */
+    private var reconnectBudget = 0
 
     /** Cola única de salida: la entrada (clics, teclas, rueda) sale por aquí, en orden y sin intercalarse. */
     private var input: Channel<List<UrObject>>? = null
@@ -175,16 +251,22 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
      * Conecta. La contraseña no se guarda en el móvil; el usuario solo se usa si el servidor trabaja con usuarios
      * (en ese caso [needsUser] pasa a `true` y el formulario lo pide).
      */
-    fun connect(host: String, port: Int, password: String = "", username: String = "") {
+    fun connect(host: String, port: Int, password: String = "", username: String = "", reconnect: Boolean = false) {
         if (job?.isActive == true) return
         closedByUser = false
         lastHost = host
         lastPort = port
         lastUser = username
-        _state.value = ConnectionState.Connecting
-        _frame.value = null
-        _monitor.value = 0
-        _monitorCount.value = 1
+        if (reconnect) {
+            // Reconexión tras un corte: se sigue en el mismo escritorio, con la última imagen y la misma pantalla.
+            _state.value = ConnectionState.Reconnecting(lastServerName)
+        } else {
+            _state.value = ConnectionState.Connecting
+            _frame.value = null
+            // Con el mismo PC se vuelve a la pantalla que se estaba viendo (también tras salir de la app).
+            _monitor.value = if (host == prefs.getString("monitor_host", null)) prefs.getInt("monitor_index", 0) else 0
+            _monitorCount.value = 1
+        }
         endpoint = Endpoint(host, port, password, username.trim().ifEmpty { null })
 
         job = viewModelScope.launch {
@@ -209,7 +291,23 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                     staleHeld.clear()
                     buttons.clearStale()
                 }
-                _state.value = ConnectionState.Connected(s.serverName ?: host)
+                // La pantalla que se estaba viendo puede no existir ya (otro PC, o menos monitores): se vuelve a la primera.
+                val monitors = s.monitorCount.value
+                Log.i("URView", "monitores al conectar: $monitors, pantalla ${_monitor.value}")
+                pendingMonitor = null
+                if (monitors != null) {
+                    if (_monitor.value >= monitors) _monitor.value = 0
+                } else if (_monitor.value != 0) {
+                    // Aún no se sabe cuántos monitores hay y el servidor no contesta a un índice que no existe: se pide la
+                    // pantalla 0 y, cuando llega su primer fotograma (con el número de monitores), se pasa a la que se quería.
+                    pendingMonitor = _monitor.value
+                    _monitor.value = 0
+                }
+                lastServerName = s.serverName ?: host
+                _state.value = ConnectionState.Connected(lastServerName)
+                _autoConnecting.value = false
+                connectionLost = false
+                if (clipboardWanted) startClipboard()
 
                 coroutineScope {
                     val sender = Channel<List<UrObject>>(Channel.UNLIMITED)
@@ -222,14 +320,37 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
                 throw e
             } catch (e: Exception) {
                 if (e is UrUserRequiredException) _needsUser.value = true
+                _autoConnecting.value = false
+                // Una conexión que estaba establecida (o que ya se está reintentando) y se corta no manda al formulario:
+                // Android corta la red de las apps en segundo plano, y lo que se espera es volver al mismo escritorio.
+                // Un fallo de credenciales sí es de verdad.
+                val wasEstablished = _state.value is ConnectionState.Connected || _state.value is ConnectionState.Reconnecting
+                val retryable = wasEstablished && !closedByUser && e !is UrUserRequiredException && e !is UrAuthException
                 val stuck = held.isNotEmpty() || staleHeld.isNotEmpty() || buttons.anyStuck
-                _state.value = if (closedByUser) ConnectionState.Idle
-                else ConnectionState.Failed(
-                    (e.message ?: e.javaClass.simpleName) +
-                        if (stuck) "\nHabía teclas o botones del ratón pulsados en el PC: se soltarán al reconectar." else "",
-                )
+                val reconnecting = retryable && (!foreground || reconnectBudget > 0)
+                _state.value = when {
+                    closedByUser -> ConnectionState.Idle
+                    reconnecting -> ConnectionState.Reconnecting(lastServerName)
+                    else -> ConnectionState.Failed(
+                        (e.message ?: e.javaClass.simpleName) +
+                            if (stuck) "\nHabía teclas o botones del ratón pulsados en el PC: se soltarán al reconectar." else "",
+                    )
+                }
+                if (reconnecting) {
+                    connectionLost = true
+                    // En primer plano se reintenta enseguida; en segundo plano, al volver (setForeground).
+                    if (foreground) {
+                        viewModelScope.launch {
+                            delay(RECONNECT_DELAY_MS)
+                            reconnectIfLost()
+                        }
+                    }
+                } else {
+                    connectionLost = false
+                }
             } finally {
                 stopAudio()
+                stopClipboard()
                 if (!closedByUser) staleHeld += held // el servidor no las suelta solo
                 if (closedByUser) buttons.releaseAll() else buttons.connectionLost()
                 input?.close()
@@ -261,6 +382,16 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
             decodeNanosInWindow += System.nanoTime() - decodeStart
             if (timed.monitor != _monitor.value) return@collect
             _monitorCount.value = s.monitorCount.value ?: 1
+            val wanted = pendingMonitor
+            if (wanted != null) {
+                pendingMonitor = null
+                if (wanted in 1 until _monitorCount.value) {
+                    // Este fotograma era solo para saber cuántos monitores hay: la pantalla que se quería es otra.
+                    _monitor.value = wanted
+                    moveThrottle.reset()
+                    return@collect
+                }
+            }
             _frame.value = ScreenFrame(
                 bitmap.asImageBitmap(),
                 timed.frame.x, timed.frame.y, timed.frame.width, timed.frame.height,
@@ -287,6 +418,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     fun selectMonitor(index: Int) {
         if (index == _monitor.value || index !in 0 until _monitorCount.value) return
         _monitor.value = index
+        prefs.edit().putString("monitor_host", lastHost).putInt("monitor_index", index).apply()
         _frame.value = null
         moveThrottle.reset() // los MoveTo enviados eran de otro monitor: su cursor no coincidiría
     }
@@ -304,9 +436,218 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
      * no libera, y nadie los está viendo.
      */
     fun setForeground(foreground: Boolean) {
+        this.foreground = foreground
+        if (foreground) {
+            foregroundAt = SystemClock.elapsedRealtime()
+            reconnectBudget = RECONNECT_ATTEMPTS
+            reconnectIfLost()
+        }
         session?.setPaused(!foreground)
         if (!foreground) stopAudio() // sin la app delante Android puede cortar la red en cualquier momento: mejor apagarlo
+        // Lo mismo con el portapapeles: se para con la red todavía viva, para que el complemento del PC cierre su sesión
+        // él solo y no se encuentre con una conexión muerta. Al volver se reactiva (si el usuario lo tenía encendido).
+        if (!foreground) {
+            backgroundAt = SystemClock.elapsedRealtime()
+            stopClipboard()
+        }
+        if (foreground && clipboardWanted && _clipboard.value.let { it is ClipboardState.Off || it is ClipboardState.Unavailable }) {
+            if (SystemClock.elapsedRealtime() - backgroundAt < STALE_AFTER_MS) {
+                startClipboard()
+            } else {
+                // Tras un buen rato fuera, la conexión principal suele estar muerta (Android la corta) y se va a reconectar
+                // sola en un momento: abrir ya la del portapapeles solo dejaría una sesión huérfana en el PC.
+                viewModelScope.launch {
+                    delay(STALE_GRACE_MS)
+                    if (clipboardWanted && this@ViewerViewModel.foreground &&
+                        _state.value is ConnectionState.Connected && _clipboard.value is ClipboardState.Off
+                    ) {
+                        startClipboard()
+                    }
+                }
+            }
+        }
     }
+
+    /** Reconecta una vez, con lo mismo que la última conexión, si se perdió estando establecida y no fue el usuario quien salió. */
+    private fun reconnectIfLost() {
+        val e = endpoint ?: return
+        if (!connectionLost || closedByUser || !foreground || reconnectBudget <= 0) return
+        if (_state.value !is ConnectionState.Reconnecting || job?.isActive == true) return
+        reconnectBudget--
+        connect(e.host, e.port, e.password, e.username.orEmpty(), reconnect = true)
+    }
+
+    /** Enciende la sincronización del portapapeles si está apagada o falló, y la apaga si está activa o arrancando. */
+    fun toggleClipboard() {
+        if (_clipboard.value is ClipboardState.Starting || _clipboard.value is ClipboardState.On) {
+            clipboardWanted = false
+            prefs.edit().putBoolean("clipboard_sync", false).apply()
+            stopClipboard()
+        } else {
+            clipboardWanted = true
+            prefs.edit().putBoolean("clipboard_sync", true).apply()
+            pendingDeviceSync = true
+            startClipboard()
+        }
+    }
+
+    private fun startClipboard() {
+        val e = endpoint ?: return
+        if (_state.value !is ConnectionState.Connected) return
+        clipSync?.stop()
+        val generation = ++clipGeneration
+        val sync = ClipboardSync(
+            e.host, e.port, clipboardDeviceId, e.password, e.username, viewModelScope,
+            onState = { state ->
+                if (generation == clipGeneration) {
+                    _clipboard.value = state
+                    if (state is ClipboardState.On) {
+                        viewModelScope.launch {
+                            pendingOutgoing?.let { item ->
+                                pendingOutgoing = null
+                                announceSending(item)
+                                clipSync?.send(item)
+                            }
+                            if (pendingDeviceSync) syncFromDevice()
+                        }
+                    }
+                }
+            },
+            onReceived = { item -> if (generation == clipGeneration) viewModelScope.launch { applyFromPc(item) } },
+            onSent = { item, ok ->
+                if (generation == clipGeneration) viewModelScope.launch {
+                    if (ok) {
+                        lastSentHash = item.hash
+                        if (item.kind != ClipKind.TEXT) {
+                            val what = if (item.kind == ClipKind.IMAGE) "Imagen" else "Archivos"
+                            _clipboardNotices.tryEmit("$what mandados al PC (${formatSize(item.bytes.size.toLong())}): pégalos allí.")
+                        }
+                    } else {
+                        // No llegó: se vuelve a mirar el portapapeles en cuanto haya conexión.
+                        lastDeviceStamp = 0L
+                        pendingDeviceSync = true
+                    }
+                }
+            },
+            onNotice = { text -> if (generation == clipGeneration) _clipboardNotices.tryEmit(text) },
+        )
+        clipSync = sync
+        // Al volver a estar lista hay que mirar lo que se haya copiado en el dispositivo mientras tanto.
+        pendingDeviceSync = true
+        _clipboard.value = ClipboardState.Starting
+        sync.start()
+    }
+
+    private fun stopClipboard() {
+        clipGeneration++
+        clipSync?.stop()
+        clipSync = null
+        pendingDeviceSync = false
+        _clipboard.value = ClipboardState.Off
+    }
+
+    /**
+     * La ventana de la app gana o pierde el foco. Android 10+ solo deja leer el portapapeles a la ventana que lo tiene, así
+     * que al ganarlo es cuando se mira lo copiado en otra app y se manda al PC.
+     */
+    fun onWindowFocus(focused: Boolean) {
+        windowFocused = focused
+        if (focused) syncFromDevice()
+    }
+
+    /** Manda al PC lo copiado en el dispositivo si es nuevo (y reciente). Si ahora no se puede mirar, queda pendiente. */
+    private fun syncFromDevice() {
+        if (!clipboardWanted) return
+        val sync = clipSync
+        if (sync == null || _clipboard.value !is ClipboardState.On || !windowFocused) {
+            pendingDeviceSync = true
+            return
+        }
+        pendingDeviceSync = false
+        val stamp = deviceClipboard.stamp()
+        if (stamp != 0L && stamp == lastDeviceStamp) return
+        lastDeviceStamp = stamp
+        if (stamp != 0L && System.currentTimeMillis() - stamp > DEVICE_CLIP_MAX_AGE_MS) return
+        val generation = clipGeneration
+        viewModelScope.launch {
+            // Leer imágenes y ficheros es E/S (y puede tardar): fuera del hilo principal.
+            val read = withContext(Dispatchers.IO) { deviceClipboard.read(CLIP_MAX_BYTES) }
+            if (generation != clipGeneration) return@launch
+            when (read) {
+                is ClipRead.Found -> {
+                    val hash = read.item.hash
+                    // Sin marca temporal no se sabe si es nuevo: se compara con lo último que llegó del PC o se mandó.
+                    if (hash == lastSentHash || (stamp == 0L && hash == lastAppliedHash)) return@launch
+                    announceSending(read.item)
+                    sync.send(read.item)
+                }
+                is ClipRead.TooLarge -> _clipboardNotices.tryEmit(tooLargeNotice(read.bytes))
+                ClipRead.Nothing -> {}
+            }
+        }
+    }
+
+    /**
+     * Manda al PC los ficheros elegidos con el selector (se quedan en su portapapeles, listos para pegar en el Explorador).
+     * Hace falta la sincronización activa: es el mismo canal.
+     */
+    fun sendFiles(uris: List<android.net.Uri>) {
+        if (uris.isEmpty()) return
+        if (!clipboardWanted) {
+            _clipboardNotices.tryEmit("Activa antes la sincronización del portapapeles (el icono de la tablilla) para mandar archivos al PC.")
+            return
+        }
+        viewModelScope.launch {
+            // Se lee ya, mientras los permisos del selector siguen vigentes; el selector saca a la app de primer plano y
+            // la sincronización puede estar reconectándose, así que el envío espera a que esté lista.
+            val read = withContext(Dispatchers.IO) { deviceClipboard.readUris(uris, CLIP_MAX_BYTES) }
+            when (read) {
+                is ClipRead.Found -> {
+                    val sync = clipSync
+                    if (sync != null && _clipboard.value is ClipboardState.On) {
+                        announceSending(read.item)
+                        sync.send(read.item)
+                    } else {
+                        pendingOutgoing = read.item
+                    }
+                }
+                is ClipRead.TooLarge -> _clipboardNotices.tryEmit(tooLargeNotice(read.bytes))
+                ClipRead.Nothing -> _clipboardNotices.tryEmit("No se pudo leer lo que se eligió.")
+            }
+        }
+    }
+
+    private fun tooLargeNotice(bytes: Long) =
+        "Lo copiado en el dispositivo (${formatSize(bytes)}) es demasiado grande para mandarlo al PC: el tope es " +
+            "${ClipLimits.DEFAULT_MAX_MB} MB (1 MB si es texto)."
+
+    private fun announceSending(item: ClipItem) {
+        if (item.bytes.size >= BIG_TRANSFER_BYTES) {
+            _clipboardNotices.tryEmit("Mandando al PC (${formatSize(item.bytes.size.toLong())})…")
+        }
+    }
+
+    private fun applyFromPc(item: ClipItem) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { deviceClipboard.apply(item) }
+            when (result) {
+                is ApplyResult.Done -> result.notice?.let { _clipboardNotices.tryEmit(it) }
+                ApplyResult.Unsupported, ApplyResult.Failed -> {
+                    _clipboardNotices.tryEmit("Lo que se copió en el PC no se puede pasar a este dispositivo.")
+                    return@launch
+                }
+            }
+            lastDeviceStamp = deviceClipboard.stamp()
+            lastSentHash = null // algo nuevo manda: lo que se copie después aquí, aunque sea igual a lo anterior, hay que mandarlo
+            lastAppliedHash = ClipHash.sha256Hex(
+                if (item.kind == ClipKind.TEXT) DeviceClipboard.normalizeText(item.bytes) else item.bytes,
+            )
+        }
+    }
+
+    private fun formatSize(bytes: Long): String =
+        if (bytes >= 1_048_576) String.format(Locale.getDefault(), "%.1f MB", bytes / 1_048_576.0)
+        else String.format(Locale.getDefault(), "%d KB", maxOf(1L, bytes / 1024))
 
     /** Enciende el audio si está apagado o falló, y lo apaga si está sonando o arrancando. */
     fun toggleAudio() {
@@ -405,6 +746,9 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
 
     fun disconnect() {
         closedByUser = true
+        connectionLost = false
+        // Reconectando no hay conexión que cerrar: solo se deja de reintentar y se vuelve al formulario.
+        if (_state.value is ConnectionState.Reconnecting && job?.isActive != true) _state.value = ConnectionState.Idle
         val s = session
         val conn = connection
         val heldNames = held.toList()
@@ -428,8 +772,32 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         audioStreamer?.stop()
+        clipSync?.stop()
         connection?.close()
         job?.cancel()
+    }
+
+    private companion object {
+        /** Intentos de reconexión automática tras cada vuelta a primer plano (la red puede tardar un momento en volver). */
+        const val RECONNECT_ATTEMPTS = 3
+
+        /** Espera entre un intento fallido de reconexión y el siguiente. */
+        const val RECONNECT_DELAY_MS = 1_200L
+
+        /** Pasado este tiempo en segundo plano se da por hecho que Android ha cortado la conexión principal. */
+        const val STALE_AFTER_MS = 5_000L
+
+        /** Lo que se espera a ver si la conexión principal se reconecta antes de abrir la del portapapeles. */
+        const val STALE_GRACE_MS = 1_800L
+
+        /** Tope de tamaño de imágenes y ficheros (en bytes) que se mandan al PC; el mismo que se le pide al complemento. */
+        const val CLIP_MAX_BYTES = ClipLimits.DEFAULT_MAX_MB * 1024L * 1024L
+
+        /** Desde este tamaño se avisa de que se está mandando algo. */
+        const val BIG_TRANSFER_BYTES = 2 * 1024 * 1024
+
+        /** Lo copiado en el dispositivo hace más que esto no se manda al PC al volver a la app: ya no es «lo que acabo de copiar». */
+        const val DEVICE_CLIP_MAX_AGE_MS = 5 * 60_000L
     }
 
     private fun newDeviceId(): String =

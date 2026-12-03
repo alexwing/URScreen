@@ -1,0 +1,6 @@
+meta.id: URScreen.Clipboard
+meta.name: UR Screen Clipboard
+meta.author: UR Screen
+meta.description: Sincroniza el portapapeles del PC con la app UR Screen. Se usa desde la app.
+meta.platform: windows
+meta.tags.category: utility

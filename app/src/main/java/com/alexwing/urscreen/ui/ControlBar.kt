@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
@@ -43,6 +44,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.alexwing.urscreen.audio.AudioState
+import com.alexwing.urscreen.clipboard.ClipboardState
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -65,12 +67,15 @@ fun ControlBar(
     monitorCount: Int,
     keyboardOpen: Boolean,
     audio: AudioState,
+    clipboard: ClipboardState,
     offset: Offset,
     onOffsetChange: (Offset) -> Unit,
     viewSize: IntSize,
     onMonitor: (Int) -> Unit,
     onToggleKeyboard: () -> Unit,
     onToggleAudio: () -> Unit,
+    onToggleClipboard: () -> Unit,
+    onSendFiles: () -> Unit,
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -136,6 +141,25 @@ fun ControlBar(
                 AudioState.On -> SpeakerIcon(ActiveIcon, waves = true, crossed = false)
                 is AudioState.Unavailable -> SpeakerIcon(ErrorIcon, waves = false, crossed = true)
             }
+        }
+        BarButton(
+            when (clipboard) {
+                ClipboardState.Off -> "Activar la sincronización del portapapeles"
+                ClipboardState.Starting -> "Activando la sincronización del portapapeles"
+                ClipboardState.On -> "Desactivar la sincronización del portapapeles"
+                is ClipboardState.Unavailable -> "Portapapeles no disponible: reintentar"
+            },
+            onClick = onToggleClipboard,
+        ) {
+            when (clipboard) {
+                ClipboardState.Off -> ClipboardIcon(IdleIcon, crossed = true)
+                ClipboardState.Starting -> ClipboardIcon(ActiveIcon.copy(alpha = 0.5f), crossed = false)
+                ClipboardState.On -> ClipboardIcon(ActiveIcon, crossed = false)
+                is ClipboardState.Unavailable -> ClipboardIcon(ErrorIcon, crossed = true)
+            }
+        }
+        BarButton("Mandar archivos al PC", onClick = onSendFiles) {
+            UploadIcon(if (clipboard is ClipboardState.On) ActiveIcon else IdleIcon)
         }
         BarButton("Salir", onClick = onDisconnect) { PowerIcon(IdleIcon) }
     }
@@ -249,6 +273,39 @@ private fun SpeakerIcon(color: Color, waves: Boolean, crossed: Boolean) {
             drawLine(color, Offset(13.5f * u, 7.5f * u), Offset(18.5f * u, 12.5f * u), 1.7f * u, StrokeCap.Round)
             drawLine(color, Offset(18.5f * u, 7.5f * u), Offset(13.5f * u, 12.5f * u), 1.7f * u, StrokeCap.Round)
         }
+    }
+}
+
+/** Portapapeles: la tablilla con su pinza y dos líneas de texto; tachada está apagada o no disponible. */
+@Composable
+private fun ClipboardIcon(color: Color, crossed: Boolean) {
+    Canvas(Modifier.size(IconSize)) {
+        val u = size.width / 20f
+        val w = 1.6f * u
+        drawRoundRect(color, Offset(3.5f * u, 4f * u), Size(13f * u, 14f * u), CornerRadius(2f * u), style = Stroke(w))
+        drawRoundRect(color, Offset(7f * u, 2f * u), Size(6f * u, 4f * u), CornerRadius(1.2f * u))
+        drawLine(color, Offset(6.5f * u, 10f * u), Offset(13.5f * u, 10f * u), 1.3f * u, StrokeCap.Round)
+        drawLine(color, Offset(6.5f * u, 13.5f * u), Offset(11f * u, 13.5f * u), 1.3f * u, StrokeCap.Round)
+        if (crossed) drawLine(color, Offset(2.5f * u, 17.5f * u), Offset(17.5f * u, 3f * u), 1.7f * u, StrokeCap.Round)
+    }
+}
+
+/** Mandar archivos: una flecha hacia arriba saliendo de una bandeja. */
+@Composable
+private fun UploadIcon(color: Color) {
+    Canvas(Modifier.size(IconSize)) {
+        val u = size.width / 20f
+        val w = 1.7f * u
+        drawLine(color, Offset(10f * u, 12.5f * u), Offset(10f * u, 3f * u), w, StrokeCap.Round)
+        drawLine(color, Offset(6f * u, 7f * u), Offset(10f * u, 3f * u), w, StrokeCap.Round)
+        drawLine(color, Offset(14f * u, 7f * u), Offset(10f * u, 3f * u), w, StrokeCap.Round)
+        val tray = Path().apply {
+            moveTo(3f * u, 12f * u)
+            lineTo(3f * u, 16.5f * u)
+            lineTo(17f * u, 16.5f * u)
+            lineTo(17f * u, 12f * u)
+        }
+        drawPath(tray, color, style = Stroke(w, cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 

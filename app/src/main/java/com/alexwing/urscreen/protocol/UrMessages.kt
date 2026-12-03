@@ -1,5 +1,6 @@
 package com.alexwing.urscreen.protocol
 
+import com.alexwing.urscreen.clipboard.ClipHead
 import java.util.Base64
 
 /** Valores del campo `Action`, comunes a la web y al TCP. */
@@ -41,6 +42,9 @@ class AudioFormatInfo(val sampleRate: Int, val channels: Int, val bits: Int)
 /** Trozos de audio seguidos tal como llegan del complemento ([AudioChunks][com.alexwing.urscreen.audio.AudioChunks] los separa). */
 class AudioBlob(val data: ByteArray, val firstSeq: Int, val count: Int)
 
+/** Trozo de un elemento del portapapeles que manda el PC: [id] del elemento, [index] del trozo y sus bytes ya decodificados. */
+class ClipChunkMsg(val id: Long, val index: Int, val data: ByteArray)
+
 /**
  * Constructores de los paquetes que envía el cliente. Los campos van en orden alfabético, como hace la
  * app oficial, y los tests comprueban que salen byte a byte iguales a los capturados.
@@ -52,6 +56,9 @@ object UrMessages {
 
     /** Remote propio (carpeta `server/URScreenAudio` del repositorio) que instala el usuario en el PC: el servidor no trae audio. */
     const val AUDIO_REMOTE = "URScreen.Audio"
+
+    /** Remote propio del portapapeles (`server/URScreenClipboard`), como [AUDIO_REMOTE]: el servidor no trae portapapeles. */
+    const val CLIPBOARD_REMOTE = "URScreen.Clipboard"
 
     fun handshake(source: String, clientNonce: String) = urObject {
         byte("Action", UrAction.HANDSHAKE)
@@ -219,6 +226,61 @@ object UrMessages {
     /** ¿Lleva el paquete el latido que el complemento manda cada segundo (control `audio_alive`)? */
     fun isAudioAlive(packet: UrObject): Boolean =
         packet.obj("Layout")?.list("Controls")?.any { it.string("ID") == "audio_alive" } == true
+
+    /** Arranca el programa auxiliar del portapapeles: tamaño de trozo en KiB, trozos por tick y tope en MiB. */
+    fun clipStart(source: String, chunkKb: Int = 48, perTick: Int = 2, maxMb: Int = 50) = runAction(
+        source, CLIPBOARD_REMOTE, "start", null,
+        listOf("chunk_kb" to chunkKb.toString(), "per_tick" to perTick.toString(), "max_mb" to maxMb.toString()),
+    )
+
+    fun clipStop(source: String) = runAction(source, CLIPBOARD_REMOTE, "stop", null, emptyList())
+
+    /** Aviso de que la app sigue ahí (cada segundo): el complemento termina su sesión si dejan de llegar. */
+    fun clipPing(source: String) = runAction(source, CLIPBOARD_REMOTE, "ping", null, emptyList())
+
+    /**
+     * Manda un trozo (base64 en [data]) de un elemento que la app quiere poner en el portapapeles del PC. [kind] es
+     * `text`, `image` o `files`; [index] y [count] son el índice y el total de trozos; [hash] el SHA-256 del payload entero.
+     */
+    fun clipPut(source: String, id: Long, kind: String, index: Int, count: Int, hash: String, data: String) = runAction(
+        source, CLIPBOARD_REMOTE, "put", null,
+        listOf(
+            "id" to id.toString(), "kind" to kind, "i" to index.toString(), "n" to count.toString(),
+            "hash" to hash, "data" to data,
+        ),
+    )
+
+    /** ¿Lleva el paquete el control `clip_ready` (el programa auxiliar ya escucha el portapapeles)? */
+    fun isClipReady(packet: UrObject): Boolean = clipControl(packet, "clip_ready") != null
+
+    /** ¿Lleva el paquete el latido del programa auxiliar (control `clip_alive`)? */
+    fun isClipAlive(packet: UrObject): Boolean = clipControl(packet, "clip_alive") != null
+
+    /** Cabecera de un elemento del PC (control `clip_head`, la línea de `<id>.head` en `Text`), o `null` si no es válida. */
+    fun parseClipHead(packet: UrObject): ClipHead? {
+        val text = clipControl(packet, "clip_head")?.string("Text") ?: return null
+        return ClipHead.parse(text)
+    }
+
+    /**
+     * Un trozo de un elemento del PC (control `clip_chunk`: base64 en `Text`, `X` = id del elemento, `Y` = índice), o
+     * `null` si faltan esos campos o el base64 no es válido.
+     */
+    fun parseClipChunk(packet: UrObject): ClipChunkMsg? {
+        val control = clipControl(packet, "clip_chunk") ?: return null
+        val text = control.string("Text") ?: return null
+        val id = control.int("X") ?: return null
+        val index = control.int("Y") ?: return null
+        val data = try {
+            Base64.getDecoder().decode(text)
+        } catch (e: IllegalArgumentException) {
+            return null
+        }
+        return ClipChunkMsg(id.toLong(), index, data)
+    }
+
+    private fun clipControl(packet: UrObject, id: String): UrObject? =
+        packet.obj("Layout")?.list("Controls")?.firstOrNull { it.string("ID") == id }
 
     /** Número de monitores que anuncia el servidor, o `null` si el paquete no lo lleva. */
     fun parseMonitorCount(packet: UrObject): Int? {
