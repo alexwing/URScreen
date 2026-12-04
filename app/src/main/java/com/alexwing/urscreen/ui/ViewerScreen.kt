@@ -75,6 +75,22 @@ private val ScrollPerNotch = 24.dp
 fun ViewerScreen(vm: ViewerViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     val autoConnecting by vm.autoConnecting.collectAsStateWithLifecycle()
+
+    // Primer plano o no, desde aquí y no desde el visor: el visor solo existe con la conexión establecida, y la app
+    // puede pasar a segundo plano (y Android cortarle la red) justo al abrirla, antes de que llegue a componerse.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> vm.setForeground(true)
+                Lifecycle.Event.ON_STOP -> vm.setForeground(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     // Conectado y reconectando son el mismo escritorio: una sola llamada, para que el zoom, el teclado y la barra no se
     // pierdan en el cambio de uno a otro.
     val serverName = (state as? ConnectionState.Connected)?.serverName ?: (state as? ConnectionState.Reconnecting)?.serverName
@@ -238,9 +254,7 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
                 Lifecycle.Event.ON_STOP -> {
                     keyboard.releaseAll()
                     vm.releaseMouseButtons()
-                    vm.setForeground(false)
                 }
-                Lifecycle.Event.ON_START -> vm.setForeground(true)
                 else -> Unit
             }
         }

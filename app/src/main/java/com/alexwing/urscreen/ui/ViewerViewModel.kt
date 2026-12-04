@@ -72,7 +72,10 @@ data class Stats(
 class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("urscreen", 0)
 
-    private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Idle)
+    private val _state = MutableStateFlow<ConnectionState>(ConnectionState.Idle).also { flow ->
+        // Solo el nombre del estado (nada del servidor ni de la pantalla): para ver en el log qué pasó con la conexión.
+        viewModelScope.launch { flow.collect { Log.i("URView", "estado: ${it::class.simpleName}") } }
+    }
     val state: StateFlow<ConnectionState> = _state
 
     private val _frame = MutableStateFlow<ScreenFrame?>(null)
@@ -230,7 +233,7 @@ class ViewerViewModel(app: Application) : AndroidViewModel(app) {
     private var backgroundAt = 0L
 
     /** Reintentos automáticos que quedan tras la última vuelta a primer plano. */
-    private var reconnectBudget = 0
+    private var reconnectBudget = RECONNECT_ATTEMPTS
 
     /** Cola única de salida: la entrada (clics, teclas, rueda) sale por aquí, en orden y sin intercalarse. */
     private var input: Channel<List<UrObject>>? = null
