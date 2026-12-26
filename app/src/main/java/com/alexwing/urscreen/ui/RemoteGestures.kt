@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.AwaitPointerEventScope
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
@@ -25,24 +26,31 @@ interface RemoteGestureHandler {
     /** Un dedo, toque corto. */
     fun onTap(position: Offset, viewSize: IntSize)
 
-    /** Un dedo quieto durante [RemoteGestures.LONG_PRESS_MS]. */
+    /** Un dedo que se desliza sin haber esperado: desplaza la vista (si tiene zoom). [delta] es lo movido en este evento. */
+    fun onPan(delta: Offset, viewSize: IntSize)
+
+    /** El dedo lleva quieto [RemoteGestures.HOLD_MS]: ya «agarra». Moverlo ahora arrastra; soltarlo es clic derecho. */
+    fun onHold(position: Offset, viewSize: IntSize)
+
+    /** Se suelta sin moverse tras [onHold]: clic derecho. */
     fun onLongPress(position: Offset, viewSize: IntSize)
 
-    /** Dos dedos: `zoom` es el factor respecto al evento anterior, `pan` el desplazamiento del centro. */
+    /** Empieza a arrastrar lo que hay en [start], donde se apoyó el dedo (no donde está ahora, que ya se ha movido). */
+    fun onDragStart(start: Offset, viewSize: IntSize)
+    fun onDragMove(position: Offset, viewSize: IntSize)
+    fun onDragEnd(position: Offset, viewSize: IntSize)
+
+    /** Se acaba lo que empezó en [onHold], de la forma que sea (también si el gesto se cancela a medias). */
+    fun onHoldFinished()
+
+    /** Pellizco: `zoom` es el factor respecto al evento anterior, `pan` el desplazamiento del centro. */
     fun onPinchPan(centroid: Offset, zoom: Float, pan: Offset, viewSize: IntSize)
 
-    /** Se empieza a hacer rueda con tres dedos; `centroid` es el centro de los dedos. La rueda actúa sobre lo que hay bajo el cursor del PC. */
+    /** Se empieza a hacer rueda; `centroid` es el centro de los dedos. La rueda actúa sobre lo que hay bajo el cursor del PC. */
     fun onScrollStart(centroid: Offset, viewSize: IntSize)
 
-    /** Rueda (dos dedos sin zoom, o tres o más): desplazamiento vertical del centro en este evento (positivo = hacia abajo). */
+    /** Rueda (dos dedos o más): desplazamiento vertical del centro en este evento (positivo = hacia abajo). */
     fun onScroll(deltaY: Float, viewSize: IntSize)
-
-    /**
-     * ¿Hacen rueda dos dedos que se arrastran en vertical? Sí cuando la vista no tiene zoom (no hay nada que desplazar,
-     * y los tres dedos los suele quitar el sistema para capturar la pantalla); con zoom, dos dedos desplazan la vista.
-     * Se consulta al decidir qué gesto es, al empezar.
-     */
-    val twoFingerScroll: Boolean
 
     /** Ratón físico: el puntero se mueve, con o sin botón pulsado. */
     fun onMouseMove(position: Offset, viewSize: IntSize)
@@ -58,23 +66,25 @@ interface RemoteGestureHandler {
 }
 
 object RemoteGestures {
-    /** Tiempo con el dedo quieto para que cuente como clic derecho. */
-    const val LONG_PRESS_MS = 2000L
+    /** Tiempo con el dedo quieto para «agarrar» (arrastrar o clic derecho). */
+    const val HOLD_MS = 400L
 
-    /** Cuánto debe cambiar la escala de dos dedos, sin que se muevan, para empezar a contar como zoom. */
-    const val ZOOM_START = 0.05f
+    /** Cuántos umbrales de toque debe cambiar la separación de dos dedos para que sea un pellizco. */
+    const val PINCH_SLOPS = 3f
+
+    /** Y cuánto más que el centro de los dedos: al hacer rueda la separación baila, pero el centro se mueve más. */
+    const val PINCH_DOMINANCE = 1.5f
 }
 
-private enum class Phase { Pending, Tap, Drag, Multi }
+private enum class Phase { Pending, Tap, Pan, Multi }
 
 /**
- * Reconoce los gestos de control del escritorio: toque = clic, pulsación larga (2 s) = clic derecho, dos dedos =
- * zoom y desplazamiento de la vista (o rueda si arrastran en vertical sin zoom, ver
- * [RemoteGestureHandler.twoFingerScroll]), tres dedos = rueda. Un dedo que se arrastra no hace nada (por ahora).
+ * Reconoce los gestos de control del escritorio:
+ * - un dedo: toque = clic; deslizar = desplazar la vista con zoom; mantener [RemoteGestures.HOLD_MS] y mover =
+ *   arrastrar con el botón izquierdo; mantener y soltar = clic derecho;
+ * - dos dedos o más: rueda, con zoom o sin él. Solo un pellizco claro ([classifyTwoFingers]) hace zoom.
  *
- * Con varios dedos se espera a ver qué hacen: si llega un tercero antes de que los dos primeros se muevan más
- * allá del umbral de toque, es rueda; con dos, [classifyTwoFingers] decide entre zoom/desplazamiento y rueda. Una
- * vez elegido el modo se mantiene hasta que se levantan todos los dedos.
+ * Una vez elegido el modo se mantiene hasta que se levantan todos los dedos.
  *
  * Un ratón físico ([PointerType.Mouse]) va por su propia ruta ([trackMouse]) y el reconocedor táctil lo ignora.
  */
@@ -114,8 +124,8 @@ private suspend fun PointerInputScope.trackTouch(handler: RemoteGestureHandler) 
         val slop = viewConfiguration.touchSlop
         var phase = Phase.Pending
 
-        // Fase 1: un dedo apoyado. Termina en toque, arrastre, más dedos, o expira como pulsación larga.
-        val finished = withTimeoutOrNull(RemoteGestures.LONG_PRESS_MS) {
+        // Fase 1: un dedo apoyado. Termina en toque, deslizamiento, más dedos, o se queda quieto y agarra.
+        val finished = withTimeoutOrNull(RemoteGestures.HOLD_MS) {
             while (phase == Phase.Pending) {
                 val event = awaitPointerEvent()
                 val pressed = event.changes.count { it.pressed }
@@ -124,19 +134,19 @@ private suspend fun PointerInputScope.trackTouch(handler: RemoteGestureHandler) 
                     pressed >= 2 -> phase = Phase.Multi
                     else -> {
                         val own = event.changes.firstOrNull { it.id == down.id }
-                        if (own != null && (own.position - down.position).getDistance() > slop) phase = Phase.Drag
+                        if (own != null && (own.position - down.position).getDistance() > slop) phase = Phase.Pan
                     }
                 }
             }
         }
         if (finished == null) {
-            handler.onLongPress(down.position, size)
+            trackHold(handler, down, size, slop)
             awaitAllUp()
             return@awaitEachGesture
         }
 
-        // Un dedo que se desliza no hace nada, pero si se le une otro pasa a ser un gesto de varios dedos.
-        if (phase == Phase.Drag) phase = awaitSecondFingerOrUp()
+        // Un dedo que se desliza mueve la vista; si se le une otro pasa a ser un gesto de varios dedos.
+        if (phase == Phase.Pan) phase = trackPan(handler, size)
 
         when (phase) {
             Phase.Tap -> handler.onTap(down.position, size)
@@ -144,6 +154,39 @@ private suspend fun PointerInputScope.trackTouch(handler: RemoteGestureHandler) 
             else -> Unit
         }
         awaitAllUp()
+    }
+}
+
+/** El dedo ya ha agarrado: si se mueve, arrastra hasta que se levanta; si se levanta sin moverse, clic derecho. */
+private suspend fun AwaitPointerEventScope.trackHold(
+    handler: RemoteGestureHandler,
+    down: PointerInputChange,
+    viewSize: IntSize,
+    slop: Float,
+) {
+    var dragging = false
+    try {
+        handler.onHold(down.position, viewSize)
+        while (true) {
+            val event = awaitPointerEvent()
+            val own = event.changes.firstOrNull { it.id == down.id } ?: return
+            if (!own.pressed) {
+                if (dragging) handler.onDragEnd(own.position, viewSize) else handler.onLongPress(down.position, viewSize)
+                return
+            }
+            if (!dragging) {
+                // Otro dedo antes de empezar a mover: no está claro qué se quería, mejor no hacer nada.
+                if (event.changes.count { it.pressed } >= 2) return
+                if ((own.position - down.position).getDistance() > slop) {
+                    dragging = true
+                    handler.onDragStart(down.position, viewSize)
+                }
+            }
+            if (dragging) handler.onDragMove(own.position, viewSize)
+            event.changes.forEach { it.consume() }
+        }
+    } finally {
+        handler.onHoldFinished()
     }
 }
 
@@ -155,54 +198,49 @@ private suspend fun AwaitPointerEventScope.awaitTouchDown(): PointerInputChange 
     }
 }
 
-/** Con un dedo arrastrándose: espera a que se levante (`Tap` no, `Drag` sí) o a que llegue otro dedo (`Multi`). */
-private suspend fun AwaitPointerEventScope.awaitSecondFingerOrUp(): Phase {
+/** Con un dedo deslizándose: mueve la vista hasta que se levanta (`Pan`) o llega otro dedo (`Multi`). */
+private suspend fun AwaitPointerEventScope.trackPan(handler: RemoteGestureHandler, viewSize: IntSize): Phase {
     while (true) {
-        val pressed = awaitPointerEvent().changes.count { it.pressed }
-        if (pressed == 0) return Phase.Drag
+        val event = awaitPointerEvent()
+        val pressed = event.changes.count { it.pressed }
+        if (pressed == 0) return Phase.Pan
         if (pressed >= 2) return Phase.Multi
+        handler.onPan(event.calculatePan(), viewSize)
+        event.changes.forEach { it.consume() }
     }
 }
 
-/** Varios dedos: zoom y desplazamiento (dos) o rueda (tres). Ver [remoteGestures]. */
+/** Varios dedos: rueda, o zoom si es un pellizco claro. Ver [remoteGestures]. */
 private suspend fun AwaitPointerEventScope.trackMultiTouch(
     handler: RemoteGestureHandler,
     viewSize: IntSize,
     slop: Float,
 ) {
-    var mode = MultiMode.Undecided
-    var zoomAccumulated = 1f
-    var panAccumulated = Offset.Zero
+    var mode: MultiMode? = null
     // El evento que nos trajo hasta aquí ya tiene dos dedos; no hay desplazamiento acumulado todavía.
+    val startSpan = currentEvent.fingerSpan()
+    var panAccumulated = Offset.Zero
     while (true) {
         val event = awaitPointerEvent()
         val pressed = event.changes.count { it.pressed }
         if (pressed == 0) return
-        val zoom = event.calculateZoom()
         val pan = event.calculatePan()
         when (mode) {
-            MultiMode.Undecided -> if (pressed >= 3) {
-                mode = MultiMode.Scroll
-                handler.onScrollStart(event.calculateCentroid(useCurrent = true), viewSize)
-                handler.onScroll(pan.y, viewSize)
-            } else {
-                zoomAccumulated *= zoom
+            null -> {
                 panAccumulated += pan
-                when (classifyTwoFingers(zoomAccumulated, panAccumulated, slop, handler.twoFingerScroll)) {
-                    MultiMode.Scroll -> {
-                        mode = MultiMode.Scroll
-                        handler.onScrollStart(event.calculateCentroid(useCurrent = true), viewSize)
-                        handler.onScroll(panAccumulated.y, viewSize)
-                    }
-                    MultiMode.Pinch -> {
-                        mode = MultiMode.Pinch
-                        handler.onPinchPan(event.calculateCentroid(useCurrent = true), zoomAccumulated, panAccumulated, viewSize)
-                    }
-                    else -> Unit
+                mode = when {
+                    pressed >= 3 -> MultiMode.Scroll
+                    pressed == 2 -> classifyTwoFingers(event.fingerSpan() - startSpan, panAccumulated, slop)
+                    else -> null
                 }
+                if (mode == MultiMode.Scroll) {
+                    handler.onScrollStart(event.calculateCentroid(useCurrent = true), viewSize)
+                    handler.onScroll(panAccumulated.y, viewSize)
+                }
+                // El zoom empieza desde aquí, sin aplicar de golpe lo que costó reconocerlo.
             }
             MultiMode.Pinch -> if (pressed >= 2) {
-                handler.onPinchPan(event.calculateCentroid(useCurrent = true), zoom, pan, viewSize)
+                handler.onPinchPan(event.calculateCentroid(useCurrent = true), event.calculateZoom(), pan, viewSize)
             }
             MultiMode.Scroll -> handler.onScroll(pan.y, viewSize)
         }
@@ -210,20 +248,29 @@ private suspend fun AwaitPointerEventScope.trackMultiTouch(
     }
 }
 
-internal enum class MultiMode { Undecided, Pinch, Scroll }
+/** Separación entre los dos primeros dedos apoyados, en píxeles (0 si no hay dos). */
+private fun PointerEvent.fingerSpan(): Float {
+    val fingers = changes.filter { it.pressed }
+    return if (fingers.size < 2) 0f else (fingers[0].position - fingers[1].position).getDistance()
+}
+
+internal enum class MultiMode { Pinch, Scroll }
 
 /**
- * Qué son dos dedos que llevan [zoomAccumulated] de cambio de escala y [panAccumulated] de desplazamiento del centro
- * desde que se juntaron: `null` mientras no se mueven lo bastante, [MultiMode.Scroll] si arrastran en vertical sin
- * cambiar de distancia y [scrollEnabled] (vista sin zoom), y [MultiMode.Pinch] (zoom y desplazamiento) en los demás casos.
+ * Qué son dos dedos cuya separación ha cambiado [spanChange] píxeles y cuyo centro se ha movido [pan] desde que se
+ * juntaron; `null` mientras no está claro. En la duda gana la rueda, que es lo que se usa sin parar: para que sea un
+ * pellizco la separación tiene que cambiar mucho y bastante más de lo que se mueve el centro (con un dedo quieto y el
+ * otro moviéndose, el centro se mueve la mitad de lo que cambia la separación).
  */
-internal fun classifyTwoFingers(zoomAccumulated: Float, panAccumulated: Offset, slop: Float, scrollEnabled: Boolean): MultiMode? {
-    val zoomed = abs(zoomAccumulated - 1f) > RemoteGestures.ZOOM_START
-    val moved = panAccumulated.getDistance() > slop
-    if (!zoomed && !moved) return null
-    if (zoomed) return MultiMode.Pinch
-    val clearlyVertical = abs(panAccumulated.y) > 2f * abs(panAccumulated.x)
-    return if (scrollEnabled && clearlyVertical) MultiMode.Scroll else MultiMode.Pinch
+internal fun classifyTwoFingers(spanChange: Float, pan: Offset, slop: Float): MultiMode? {
+    val span = abs(spanChange)
+    val moved = pan.getDistance()
+    return when {
+        span > RemoteGestures.PINCH_SLOPS * slop && span > RemoteGestures.PINCH_DOMINANCE * moved -> MultiMode.Pinch
+        moved > slop && moved > span -> MultiMode.Scroll
+        moved > RemoteGestures.PINCH_SLOPS * slop -> MultiMode.Scroll
+        else -> null
+    }
 }
 
 /** Espera a que no quede ningún dedo apoyado, para no reconocer a medias el siguiente gesto. */

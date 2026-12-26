@@ -48,3 +48,14 @@ data class ViewTransform(val zoom: Float = 1f, val panX: Float = 0f, val panY: F
         const val MAX_ZOOM = 6f
     }
 }
+
+/**
+ * Cuánto desplazar la vista en un eje cuando se arrastra algo cerca del borde: positivo al acercarse al principio (la
+ * imagen avanza y enseña lo que hay antes), negativo al final, y 0 en el centro. Crece hasta [maxStep] en el borde.
+ */
+fun edgePan(position: Float, length: Float, margin: Float, maxStep: Float): Float = when {
+    margin <= 0f || length <= 2 * margin -> 0f
+    position < margin -> maxStep * ((margin - position) / margin).coerceAtMost(1f)
+    position > length - margin -> -maxStep * ((position - (length - margin)) / margin).coerceAtMost(1f)
+    else -> 0f
+}

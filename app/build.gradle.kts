@@ -50,6 +50,7 @@ android {
     }
 
     testOptions {
+        unitTests.isIncludeAndroidResources = true // lo pide Robolectric (tests de gestos)
         unitTests.all {
             // Para ver las medidas de LiveServerTest en la salida de Gradle.
             it.testLogging.showStandardStreams = true
@@ -77,4 +78,9 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+    // Toques simulados sobre el reconocedor de gestos real, sin dispositivo.
+    testImplementation(platform("androidx.compose:compose-bom:2025.06.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

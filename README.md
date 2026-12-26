@@ -30,16 +30,19 @@ se use. Requiere Android 8.0 (API 26) o superior y el servidor de Unified Remote
 2. Handshake, autenticación (sin contraseña, con contraseña, o con usuario y contraseña) y carga de `Unified.Screen`.
 3. Bucle de fotogramas con 2 peticiones en vuelo: el servidor captura el siguiente mientras el anterior viaja.
 4. Gestos sobre la imagen:
-   - un dedo, toque: clic izquierdo; quieto 2 s: clic derecho;
-   - dos dedos: zoom (pellizco) y desplazamiento de la vista (hasta 6x); sin zoom, arrastrar los dos dedos en
-     vertical hace la rueda del ratón;
-   - tres dedos, arrastrar en vertical: rueda también (en Xiaomi/HyperOS el sistema los usa para capturar la pantalla).
+   - un dedo, toque: clic izquierdo; con zoom, deslizar un dedo desplaza la vista;
+   - mantener el dedo quieto 0,4 s: vibra y «agarra». Si se mueve, **arrastra** con el botón izquierdo desde donde se
+     apoyó (una lupa enseña lo que tapa el dedo, y con zoom la vista avanza sola al acercarse al borde); si se suelta
+     sin mover, clic derecho;
+   - dos dedos (o tres), arrastrar en vertical: rueda del ratón, con zoom o sin él;
+   - zoom (hasta 6x): la lupa de la barra. Un toque amplía alrededor de lo último que se tocó, u otra vez vuelve a la
+     vista completa; deslizar el dedo en horizontal sobre ella lo ajusta. También un pellizco claro de dos dedos.
 5. Teclado español flotante (botón «Teclado»): se arrastra por su barra de título, puede salirse de la pantalla, es
    semitransparente con el fondo difuminado. Cada tecla se pulsa al apoyar el dedo y se suelta al levantarlo, así
    que se puede **mantener** una tecla (Windows la repite sola) o mantener Mayús con un dedo y pulsar otra con otro.
    Doble toque rápido sobre un modificador (Mayús, Ctrl, Alt, Win, AltGr) lo deja fijado hasta el siguiente toque.
    Al cerrar el teclado, pasar la app a segundo plano o salir, se sueltan todas las teclas.
-6. Barra de controles de solo iconos (selector de pantalla si el PC tiene más de un monitor, teclado, audio, salir), centrada
+6. Barra de controles de solo iconos (selector de pantalla si el PC tiene más de un monitor, lupa, teclado, audio, salir), centrada
    y pegada arriba, en pantalla completa. Se mueve agarrándola por el asa de la izquierda (puntos y fps).
    El Intro del teclado es una sola tecla en forma de L, como en un teclado ISO.
 7. Teclado y ratón físicos (Bluetooth o USB): las teclas llegan al PC con los mismos nombres que usa el teclado en
@@ -184,7 +187,8 @@ app/src/main/java/com/alexwing/urscreen/
   ui/ViewerViewModel.kt    estado, conexión automática, decodificado JPEG, cola ordenada de entrada, teclas, monitor
   ui/ViewerScreen.kt       formulario de conexión y visor (Compose)
   ui/ControlBar.kt         barra de iconos movible (pantalla, teclado, audio, salir)
-  ui/RemoteGestures.kt     reconocimiento de gestos (toque, pulsación larga, 2 y 3 dedos)
+  ui/RemoteGestures.kt     reconocimiento de gestos (toque, arrastre, clic derecho, rueda, pellizco)
+  ui/DragLoupe.kt          lupa de lo que tapa el dedo mientras arrastra
   ui/ViewTransform.kt      zoom y desplazamiento de la vista (lógica pura)
   ui/TapMapper.kt          toque -> coordenadas del escritorio
   ui/ScrollAccumulator.kt  arrastre en píxeles -> pasos de rueda
@@ -291,7 +295,7 @@ $env:UR_LIVE_HOST = "127.0.0.1"
 
 ## Pendiente
 
-- Arrastre con un dedo (hoy no hace nada), teclas multimedia, otras distribuciones de teclado.
+- Teclas multimedia, otras distribuciones de teclado.
 - La autenticación con contraseña sigue la fórmula de la interfaz web del servidor, está fijada con pruebas con valores
   calculados aparte y se ha verificado en vivo contra un servidor con contraseña (el log del servidor la da por buena:
   «authenticated without encryption»); el modo «usuarios» no se ha probado contra un servidor.

@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Row
@@ -46,11 +47,15 @@ import androidx.compose.ui.unit.sp
 import com.alexwing.urscreen.audio.AudioState
 import com.alexwing.urscreen.clipboard.ClipboardState
 import java.util.Locale
+import kotlin.math.exp
 import kotlin.math.roundToInt
 
 private val ButtonWidth = 36.dp
 private val ButtonHeight = 34.dp
 private val IconSize = 20.dp
+
+/** Lo que hay que deslizar sobre la lupa para multiplicar el zoom por e (~2,7). */
+private val ZoomDragDistance = 110.dp
 
 private val IdleIcon = Color.White.copy(alpha = 0.9f)
 private val ActiveIcon = Color(0xFF8FBBFF)
@@ -66,6 +71,7 @@ fun ControlBar(
     monitor: Int,
     monitorCount: Int,
     keyboardOpen: Boolean,
+    zoom: Float,
     audio: AudioState,
     clipboard: ClipboardState,
     offset: Offset,
@@ -73,6 +79,8 @@ fun ControlBar(
     viewSize: IntSize,
     onMonitor: (Int) -> Unit,
     onToggleKeyboard: () -> Unit,
+    onToggleZoom: () -> Unit,
+    onZoomBy: (Float) -> Unit,
     onToggleAudio: () -> Unit,
     onToggleClipboard: () -> Unit,
     onSendFiles: () -> Unit,
@@ -123,6 +131,7 @@ fun ControlBar(
             )
         }
         if (monitorCount > 1) MonitorButton(monitor, monitorCount, onMonitor)
+        ZoomButton(zoom, onToggleZoom, onZoomBy)
         BarButton("Teclado", onClick = onToggleKeyboard) {
             KeyboardIcon(if (keyboardOpen) ActiveIcon else IdleIcon)
         }
@@ -190,15 +199,54 @@ private fun MonitorButton(monitor: Int, monitorCount: Int, onMonitor: (Int) -> U
     }
 }
 
+/** Lupa: un toque amplía o vuelve a la vista completa; deslizar el dedo en horizontal sobre ella ajusta el zoom. */
+@Composable
+private fun ZoomButton(zoom: Float, onToggle: () -> Unit, onZoomBy: (Float) -> Unit) {
+    val currentOnZoomBy by rememberUpdatedState(onZoomBy)
+    val zoomed = zoom > 1.001f
+    BarButton(
+        if (zoomed) "Ver la pantalla completa" else "Ampliar",
+        onClick = onToggle,
+        // Ancho fijo: si creciera al ampliar, la barra se movería bajo el dedo que está ajustando.
+        width = 62.dp,
+        modifier = Modifier.pointerInput(Unit) {
+            detectHorizontalDragGestures { change, dx ->
+                change.consume()
+                currentOnZoomBy(exp(dx / ZoomDragDistance.toPx()))
+            }
+        },
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            ZoomIcon(if (zoomed) ActiveIcon else IdleIcon)
+            Spacer(Modifier.width(3.dp))
+            Text(String.format(Locale.ROOT, "%.1fx", zoom), color = if (zoomed) ActiveIcon else IdleIcon, fontSize = 11.sp)
+        }
+    }
+}
+
+/** Lupa con un signo más. */
+@Composable
+private fun ZoomIcon(color: Color) {
+    Canvas(Modifier.size(IconSize)) {
+        val u = size.width / 20f
+        val w = 1.6f * u
+        drawCircle(color, 5.8f * u, Offset(8.5f * u, 8.5f * u), style = Stroke(w))
+        drawLine(color, Offset(13f * u, 13f * u), Offset(17.5f * u, 17.5f * u), 2f * u, StrokeCap.Round)
+        drawLine(color, Offset(6f * u, 8.5f * u), Offset(11f * u, 8.5f * u), w, StrokeCap.Round)
+        drawLine(color, Offset(8.5f * u, 6f * u), Offset(8.5f * u, 11f * u), w, StrokeCap.Round)
+    }
+}
+
 @Composable
 private fun BarButton(
     description: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     width: androidx.compose.ui.unit.Dp = ButtonWidth,
     content: @Composable BoxScope.() -> Unit,
 ) {
     Box(
-        Modifier
+        modifier
             .size(width, ButtonHeight)
             .clickable(onClickLabel = description, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = description },

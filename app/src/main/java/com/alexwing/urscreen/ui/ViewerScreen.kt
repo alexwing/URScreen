@@ -41,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.autofill.ContentType
@@ -49,6 +50,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
@@ -67,8 +69,16 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** Cuánto hay que arrastrar tres dedos para que la rueda avance un paso. */
+/** Cuánto hay que arrastrar los dedos para que la rueda avance un paso. */
 private val ScrollPerNotch = 24.dp
+
+/** Franja junto al borde en la que, al arrastrar con zoom, la vista se desplaza sola, y lo que avanza por paso. */
+private val EdgePanMargin = 48.dp
+private val EdgePanStep = 9.dp
+private const val EDGE_PAN_MS = 16L
+
+/** Zoom de la lupa la primera vez que se toca; después, el último que se usó. */
+private const val DEFAULT_ZOOM = 2f
 
 
 @Composable
@@ -241,6 +251,20 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
     val mouseScope = rememberCoroutineScope()
     val moveThrottle = vm.moveThrottle
     val wheel = remember { WheelScroll() }
+    val haptic = LocalHapticFeedback.current
+    val edgeMargin = with(LocalDensity.current) { EdgePanMargin.toPx() }
+    val edgeStep = with(LocalDensity.current) { EdgePanStep.toPx() }
+    // Dónde está el dedo mientras tiene algo agarrado (null si no): ahí se dibuja la lupa del arrastre.
+    val grabState = remember { mutableStateOf<Offset?>(null) }
+    // Último punto tocado: la lupa de la barra amplía alrededor de él, que es donde se estaba trabajando.
+    val lastTouch = remember { mutableStateOf<Offset?>(null) }
+    var lastZoom by rememberSaveable { mutableStateOf(DEFAULT_ZOOM) }
+    fun zoomBy(factor: Float, center: Offset) {
+        transformState.value = transformState.value.transformedBy(
+            factor, center.x, center.y, 0f, 0f, viewSize.width.toFloat(), viewSize.height.toFloat(),
+        )
+        if (transformState.value.zoom > 1.1f) lastZoom = transformState.value.zoom
+    }
 
     // Al cambiar de pantalla, vista completa.
     LaunchedEffect(monitor) { transformState.value = ViewTransform() }
@@ -266,12 +290,18 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
         }
     }
 
-    val gestures = remember(vm, scrollAccumulator, mouseScope, moveThrottle, wheel) {
+    val gestures = remember(vm, scrollAccumulator, mouseScope, moveThrottle, wheel, haptic, edgeMargin, edgeStep) {
         object : RemoteGestureHandler {
             /** Envío diferido de la última posición del ratón; ver [MoveThrottle]. */
             private var trailingMove: Job? = null
 
-            private fun remotePoint(position: Offset, viewSize: IntSize): SourcePoint? {
+            /** Desplaza la vista mientras se arrastra junto al borde. */
+            private var edgePanJob: Job? = null
+
+            /** Último punto del arrastre: si al soltar no se puede calcular otro, el botón se suelta ahí. */
+            private var dragPoint: SourcePoint? = null
+
+            private fun remotePoint(position: Offset, viewSize: IntSize, clamp: Boolean = false): SourcePoint? {
                 val f = frameRef.value ?: return null
                 val v = transformState.value.toView(position.x, position.y)
                 return mapTapToSource(
@@ -280,15 +310,83 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
                     f.image.width, f.image.height,
                     f.sourceWidth, f.sourceHeight,
                     f.originX, f.originY,
+                    clamp,
                 )
             }
 
             override fun onTap(position: Offset, viewSize: IntSize) {
+                lastTouch.value = position
                 remotePoint(position, viewSize)?.let { vm.tap(it.x, it.y) }
+            }
+
+            override fun onPan(delta: Offset, viewSize: IntSize) {
+                transformState.value = transformState.value.transformedBy(
+                    1f, 0f, 0f, delta.x, delta.y, viewSize.width.toFloat(), viewSize.height.toFloat(),
+                )
+            }
+
+            override fun onHold(position: Offset, viewSize: IntSize) {
+                if (remotePoint(position, viewSize) == null) return
+                lastTouch.value = position
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                grabState.value = position
             }
 
             override fun onLongPress(position: Offset, viewSize: IntSize) {
                 remotePoint(position, viewSize)?.let { vm.rightClick(it.x, it.y) }
+            }
+
+            override fun onDragStart(start: Offset, viewSize: IntSize) {
+                // El botón se pulsa donde se apoyó el dedo: es lo que se quería agarrar.
+                val p = remotePoint(start, viewSize) ?: return
+                dragPoint = p
+                moveThrottle.noteSent()
+                vm.mouseDown("Left", p.x, p.y)
+                edgePanJob = mouseScope.launch {
+                    while (true) {
+                        delay(EDGE_PAN_MS)
+                        val at = grabState.value ?: continue
+                        val before = transformState.value
+                        onPan(
+                            Offset(
+                                edgePan(at.x, viewSize.width.toFloat(), edgeMargin, edgeStep),
+                                edgePan(at.y, viewSize.height.toFloat(), edgeMargin, edgeStep),
+                            ),
+                            viewSize,
+                        )
+                        // El dedo no se ha movido, pero lo que tiene debajo sí.
+                        if (transformState.value != before) dragTo(at, viewSize)
+                    }
+                }
+            }
+
+            override fun onDragMove(position: Offset, viewSize: IntSize) {
+                if (dragPoint == null) return
+                grabState.value = position
+                dragTo(position, viewSize)
+            }
+
+            private fun dragTo(position: Offset, viewSize: IntSize) {
+                val p = remotePoint(position, viewSize, clamp = true) ?: return
+                dragPoint = p
+                sendMove(p)
+            }
+
+            override fun onDragEnd(position: Offset, viewSize: IntSize) {
+                val p = remotePoint(position, viewSize, clamp = true) ?: dragPoint ?: return
+                if (dragPoint == null) return
+                dragPoint = null
+                moveThrottle.noteSent()
+                vm.mouseUp("Left", p.x, p.y)
+            }
+
+            override fun onHoldFinished() {
+                edgePanJob?.cancel()
+                edgePanJob = null
+                grabState.value = null
+                // Sigue puesto solo si el gesto se canceló sin pasar por onDragEnd.
+                if (dragPoint != null) vm.releaseMouseButtons()
+                dragPoint = null
             }
 
             override fun onPinchPan(centroid: Offset, zoom: Float, pan: Offset, viewSize: IntSize) {
@@ -296,6 +394,7 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
                     zoom, centroid.x, centroid.y, pan.x, pan.y,
                     viewSize.width.toFloat(), viewSize.height.toFloat(),
                 )
+                if (transformState.value.zoom > 1.1f) lastZoom = transformState.value.zoom
             }
 
             override fun onScrollStart(centroid: Offset, viewSize: IntSize) {
@@ -304,17 +403,16 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
                 scrollAccumulator.reset()
             }
 
-            // Sin zoom no hay nada que desplazar con dos dedos: ahí hacen rueda. Con zoom, desplazan la vista.
-            override val twoFingerScroll: Boolean
-                get() = transformState.value.zoom <= 1.001f
-
             override fun onScroll(deltaY: Float, viewSize: IntSize) {
                 // Dedos hacia arriba = contenido hacia arriba = rueda hacia abajo (negativa), como en una pantalla táctil.
                 vm.scroll(scrollAccumulator.add(deltaY))
             }
 
             override fun onMouseMove(position: Offset, viewSize: IntSize) {
-                val p = remotePoint(position, viewSize) ?: return
+                remotePoint(position, viewSize)?.let(::sendMove)
+            }
+
+            private fun sendMove(p: SourcePoint) {
                 val now = moveThrottle.offer(p.x, p.y)
                 if (now != null) {
                     vm.moveCursor(now.x, now.y)
@@ -385,6 +483,7 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
             monitor = monitor,
             monitorCount = monitorCount,
             keyboardOpen = keyboardOpen,
+            zoom = transformState.value.zoom,
             audio = audio,
             clipboard = clipboard,
             offset = barOffset,
@@ -392,12 +491,21 @@ private fun ViewerContent(vm: ViewerViewModel, serverName: String, reconnecting:
             viewSize = viewSize,
             onMonitor = vm::selectMonitor,
             onToggleKeyboard = { keyboardOpen = !keyboardOpen },
+            onToggleZoom = {
+                if (transformState.value.zoom > 1.001f) transformState.value = ViewTransform()
+                else zoomBy(lastZoom, lastTouch.value ?: Offset(viewSize.width / 2f, viewSize.height / 2f))
+            },
+            onZoomBy = { zoomBy(it, Offset(viewSize.width / 2f, viewSize.height / 2f)) },
             onToggleAudio = vm::toggleAudio,
             onToggleClipboard = vm::toggleClipboard,
             onSendFiles = { pickFiles.launch(arrayOf("*/*")) },
             onDisconnect = vm::disconnect,
             modifier = Modifier.align(Alignment.TopCenter),
         )
+
+        val grab = grabState.value
+        val grabbedFrame = frame
+        if (grab != null && grabbedFrame != null) DragLoupe(grabbedFrame.image, transformState.value, grab, viewSize)
 
         if (reconnecting) {
             // Se sigue viendo el último fotograma del escritorio; esto solo avisa de que se está recuperando la conexión.
