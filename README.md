@@ -129,6 +129,8 @@ lo desinstala. Si el PC no lo tiene, el icono se pone rojo a los 4 s y lo dice.
   servidor.
 - **El tráfico del protocolo no va cifrado**: las pantallas y las teclas viajan en claro por la red. Úsala solo en una red
   de confianza (tu LAN) o a través de una VPN.
+- Por una VPN con datos móviles, los paquetes grandes pueden perderse sin aviso: conecta, pero no llega la imagen. La app
+  lo evita pidiendo segmentos TCP de 1200 bytes (`UrConnection`). Si aun así pasa, baja la MTU de la VPN a 1280.
 
 ## Compilar
 

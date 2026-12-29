@@ -1,5 +1,10 @@
 package com.alexwing.urscreen.net
 
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
+import android.util.Log
 import com.alexwing.urscreen.protocol.UrCodec
 import com.alexwing.urscreen.protocol.UrObject
 import com.alexwing.urscreen.protocol.UrProtocolException
@@ -32,12 +37,33 @@ class UrConnection(
     private lateinit var output: OutputStream
     private val writeLock = Mutex()
 
+    /** Antes de Android 10 comparte el descriptor con [socket]: hay que conservarlo, porque al recolectarse lo cerraría. */
+    private var sharedFd: ParcelFileDescriptor? = null
+
     suspend fun open() = withContext(Dispatchers.IO) {
         socket.tcpNoDelay = true
         socket.soTimeout = readTimeoutMs
+        limitSegmentSize()
         socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
         input = DataInputStream(BufferedInputStream(socket.getInputStream(), 64 * 1024))
         output = BufferedOutputStream(socket.getOutputStream(), 8 * 1024)
+    }
+
+    /**
+     * Anuncia al servidor segmentos TCP pequeños ([MAX_SEGMENT]). Por una VPN sobre datos móviles los paquetes de tamaño
+     * normal pueden no caber en el camino y perderse sin aviso: la conexión se abre y los mensajes cortos pasan, pero
+     * ningún fotograma llega. Tiene que hacerse antes de conectar, porque el tamaño se negocia al abrir la conexión.
+     * Si no se puede, se conecta igual con el tamaño por defecto.
+     */
+    private fun limitSegmentSize() {
+        runCatching {
+            val pfd = ParcelFileDescriptor.fromSocket(socket)
+            try {
+                Os.setsockoptInt(pfd.fileDescriptor, OsConstants.IPPROTO_TCP, TCP_MAXSEG, MAX_SEGMENT)
+            } finally {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) pfd.close() else sharedFd = pfd
+            }
+        }.onFailure { e -> runCatching { Log.w("URConn", "no se pudo limitar el segmento TCP", e) } }
     }
 
     /** Envía un paquete. Se puede llamar desde varias corrutinas a la vez (el clic y el bucle de fotogramas). */
@@ -84,5 +110,14 @@ class UrConnection(
 
     companion object {
         const val DEFAULT_PORT = 9800
+
+        /** Opción `TCP_MAXSEG` de Linux; `OsConstants` no la publica. */
+        private const val TCP_MAXSEG = 2
+
+        /**
+         * Datos por segmento TCP. Da paquetes de 1240 bytes, que con la cabecera de la VPN siguen cabiendo en redes
+         * móviles; en la red local solo cuesta alrededor de un 1 % más de cabeceras.
+         */
+        private const val MAX_SEGMENT = 1200
     }
 }
